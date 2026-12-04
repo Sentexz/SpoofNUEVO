@@ -1,0 +1,107 @@
+; RRSpooferNic.INF -- Felonious NIC identity filter
+;
+; Reports the configured current MAC as the permanent NDIS MAC so a
+; permanent-address read cannot reveal the physical NIC.
+
+[version]
+Signature       = "$Windows NT$"
+Class           = NetService
+ClassGUID       = {4D36E974-E325-11CE-BFC1-08002BE10318}
+CatalogFile     = RRSpooferNic.cat
+PnpLockdown     = 1
+Provider        = %ProviderString%
+DriverVer       = 12/01/2026,1.0.0.1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+; Copy into System32\drivers (DIRID 12) so reinstalling always replaces the
+; binary.  The driver-store layout (DIRID 13) silently keeps the first copy for
+; an unchanged DriverVer.
+[Standard.NTamd64]
+%FilterDesc%=Install_NC, MS_RRSpooferNic
+
+[Install]
+AddReg=LWF_Ndi
+Characteristics=0x40000
+NetCfgInstanceId="{9f2f8ba5-7d20-4d18-91f3-6dce8d1e4a71}"
+CopyFiles=Filter.CopyFiles.Sys
+
+[Install_NC]
+AddReg=LWF_Ndi
+Characteristics=0x40000
+NetCfgInstanceId="{9f2f8ba5-7d20-4d18-91f3-6dce8d1e4a71}"
+CopyFiles=Filter.CopyFiles.NC
+
+[SourceDisksNames]
+1=%FilterDesc%,"",,
+
+[SourceDisksFiles]
+nicfilter.sys=1
+
+[DestinationDirs]
+Filter.CopyFiles.Sys=13
+Filter.CopyFiles.NC=12
+
+[Filter.CopyFiles.Sys]
+nicfilter.sys,,,2
+
+[Filter.CopyFiles.NC]
+nicfilter.sys,,,2
+
+[LWF_Ndi]
+HKR, Ndi,Service,,"RRSpooferNic"
+HKR, Ndi,CoServices,0x00010000,"RRSpooferNic"
+HKR, Ndi,HelpText,,%FilterHelp%
+HKR, Ndi,FilterClass,,Custom
+HKR, Ndi,FilterType,0x00010001,2
+HKR, Ndi\Interfaces,UpperRange,,"noupper"
+HKR, Ndi\Interfaces,LowerRange,,"nolower"
+HKR, Ndi\Interfaces,FilterMediaTypes,,"ethernet, wan, wlan"
+; Optional so a filter that cannot load never takes the network down.
+HKR, Ndi,FilterRunType,0x00010001,2
+; Pause/restart the stack instead of a full unbind on attach/detach.
+HKR, Ndi,UnbindOnAttach,0x00010001,0
+HKR, Ndi,UnbindOnDetach,0x00010001,0
+HKR, Ndi,NdisBootStart,0x00010001,0
+
+[Install.Services]
+AddService=RRSpooferNic,,Filter.Service
+
+[Install_NC.Services]
+AddService=RRSpooferNic,,Filter.Service.NC
+
+[Filter.Service]
+DisplayName    = %FilterDesc%
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 1
+ServiceBinary  = %13%\nicfilter.sys
+LoadOrderGroup = NDIS
+Description    = %FilterDesc%
+AddReg         = NdisImPlatformBindingOptions.reg
+
+[Filter.Service.NC]
+DisplayName    = %FilterDesc%
+ServiceType    = 1
+StartType      = 1
+ErrorControl   = 1
+ServiceBinary  = %12%\nicfilter.sys
+LoadOrderGroup = NDIS
+Description    = %FilterDesc%
+AddReg         = NdisImPlatformBindingOptions.reg
+
+[Install.Remove.Services]
+DelService=RRSpooferNic,0x200
+
+[Install_NC.Remove.Services]
+DelService=RRSpooferNic,0x200
+
+[NdisImPlatformBindingOptions.reg]
+HKR, Parameters, NdisImPlatformBindingOptions,0x00010001,0
+
+[Strings]
+ProviderString="Felonious Funnery"
+ManufacturerName="Felonious Funnery"
+FilterDesc="Felonious NIC Identity Filter"
+FilterHelp="Reports the configured current MAC as the permanent MAC"

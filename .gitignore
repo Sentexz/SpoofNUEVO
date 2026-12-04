@@ -1,0 +1,7 @@
+app/build/
+driver/x64/
+driver/rr_spoofer.sys
+mapper/build/
+dist/*.pdb
+dist/*.ilk
+tests/build/
