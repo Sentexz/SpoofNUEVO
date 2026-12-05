@@ -15,6 +15,8 @@
 #include <string.h>
 #include <wchar.h>
 #include <wctype.h>
+#include <fcntl.h>
+#include <io.h>
 
 #include "state.h"
 #include "transport.h"
@@ -63,19 +65,22 @@ static ULONG g_MonitorCount;
 static wchar_t g_WinIdPath[MAX_PATH * 2];
 static RS_WINID_STATE g_WinId;
 
+static int rs_disk_ids_match(ULONG disk, const char* serial, const char* model,
+    const char* revision);
+
 static void rs_usage(void)
 {
-    wprintf(L"\nFelonious Spoofer - hardware identity suite\n\n"
-        L"  FeloniousSpoofer                 Open the graphical interface.\n"
-        L"  FeloniousSpoofer --gui           Open the graphical interface.\n"
-        L"  FeloniousSpoofer scan [--volume D:]\n"
-        L"  FeloniousSpoofer apply [options] [--yes]\n"
-        L"  FeloniousSpoofer verify\n"
-        L"  FeloniousSpoofer restore [--yes] [--allow-system-volume]\n"
-        L"  FeloniousSpoofer disable\n"
-        L"  FeloniousSpoofer nicfilter status|clear\n"
-        L"  FeloniousSpoofer gpuid           Show the display adapter identity DXGI sees.\n"
-        L"  FeloniousSpoofer selftest\n\n"
+    wprintf(L"\nMidnight - hardware identity suite\n\n"
+        L"  Midnight.exe                     Open the graphical interface.\n"
+        L"  Midnight.exe --gui               Open the graphical interface.\n"
+        L"  Midnight.exe scan [--volume D:]\n"
+        L"  Midnight.exe apply [options] [--yes]\n"
+        L"  Midnight.exe verify\n"
+        L"  Midnight.exe restore [--yes] [--allow-system-volume]\n"
+        L"  Midnight.exe disable\n"
+        L"  Midnight.exe nicfilter status|clear\n"
+        L"  Midnight.exe gpuid               Show the display adapter identity DXGI sees.\n"
+        L"  Midnight.exe selftest\n\n"
         L"Apply defaults: disk, full BIOS identity, network MACs, GPU and monitor identity.\n"
         L"Optional persistent vectors:\n"
         L"  --machine-guid          Also randomize the Windows MachineGuid.\n"
@@ -88,7 +93,7 @@ static void rs_usage(void)
         L"                          Disable a default apply vector.\n\n"
         L"Volume changes require a normal lock and dismount. The tool never forces\n"
         L"a dismount and never changes boot configuration. Backups are stored in:\n"
-        L"  %%ProgramData%%\\FeloniousSpoofer\\backup.dat\n");
+        L"  %%ProgramData%%\\Midnight\\backup.dat\n");
 }
 
 static int rs_backup_location(void)
@@ -785,7 +790,7 @@ static int rs_apply(const RS_OPTIONS* options, RS_BACKUP* backup)
             rs_bios_check_drift(&g_Bios, Firmware + 8, TableSize) > 0) {
             fwprintf(stderr,
                 L"  The BIOS journal no longer matches this firmware table. Run restore\n"
-                L"  first, or delete %%ProgramData%%\\FeloniousSpoofer\\bios.dat, then apply again.\n");
+                L"  first, or delete %%ProgramData%%\\Midnight\\bios.dat, then apply again.\n");
         }
         free(Firmware);
     }
@@ -1213,6 +1218,27 @@ static int rs_apply(const RS_OPTIONS* options, RS_BACKUP* backup)
     return Failures;
 }
 
+#define RS_SIDE_SPOOF    0
+#define RS_SIDE_ORIGINAL 1
+#define RS_SIDE_ANY      2
+
+static const wchar_t* rs_side_label(int side, int matched)
+{
+    if (side == RS_SIDE_ORIGINAL)
+        return L"ORIGINAL";
+    if (side == RS_SIDE_SPOOF)
+        return L"SPOOFED";
+    return matched == RS_SIDE_ORIGINAL ? L"ORIGINAL" : L"SPOOFED";
+}
+
+/* Which side the machine is on right now, taken from the cheapest two-sided
+ * vector, so the neutral pass normally finishes on its first try without noise. */
+static int rs_verify_hint(const RS_BACKUP* backup)
+{
+    return rs_registry_compare(0, &backup->Registry[0]) == 0 ?
+        RS_SIDE_ORIGINAL : RS_SIDE_SPOOF;
+}
+
 static int rs_verify_pair(const char* current, const RS_SMBIOS_PAIR* pair,
     const wchar_t* label, int require_original)
 {
@@ -1251,9 +1277,7 @@ static int rs_disk_ids_match(ULONG disk, const char* serial, const char* model,
     return 1;
 }
 
-static int rs_disk_ids_match(ULONG disk, const char* serial, const char* model,
-    const char* revision);
-static int rs_verify(const RS_BACKUP* backup, int require_original,
+static int rs_verify(const RS_BACKUP* backup, int side,
     const RS_OPTIONS* options, int check_all)
 {
     int Failures = 0;
@@ -1261,6 +1285,8 @@ static int rs_verify(const RS_BACKUP* backup, int require_original,
     int Index;
     RS_FIRMWARE_STATE Current;
     wchar_t Error[512];
+    int require_original = (side == RS_SIDE_ORIGINAL);
+    int Hint = rs_verify_hint(backup);
 
     wprintf(L"\nVerification against the recorded originals/replacements\n");
     for (Disk = 0; Disk < RS_MAX_DISKS; ++Disk) {
@@ -1308,80 +1334,115 @@ static int rs_verify(const RS_BACKUP* backup, int require_original,
     }
 
     if ((check_all || options->Gpu) && g_GpuCount) {
-        int GpuFailures = rs_gpu_verify(g_GpuItems, g_GpuCount,
-            require_original);
+        int Matched = side == RS_SIDE_ANY ? Hint : side;
+        int GpuFailures = rs_gpu_verify(g_GpuItems, g_GpuCount, Matched);
+        if (GpuFailures && side == RS_SIDE_ANY) {
+            Matched = Hint == RS_SIDE_ORIGINAL ? RS_SIDE_SPOOF :
+                RS_SIDE_ORIGINAL;
+            GpuFailures = rs_gpu_verify(g_GpuItems, g_GpuCount, Matched);
+        }
         if (GpuFailures) {
             wprintf(L"  GPU registry identity: CHANGED\n");
             Failures += GpuFailures;
         } else {
             wprintf(L"  GPU registry identity: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+                rs_side_label(side, Matched));
         }
     }
     if (options->MachineSid) {
         int State = rs_msid_state();
         if (State < 0)
             wprintf(L"  MachineSid: unknown\n");
-        else if (State == (require_original ? 0 : 1))
+        else if (side == RS_SIDE_ANY ? (State == 0 || State == 1) :
+                State == (require_original ? 0 : 1))
             wprintf(L"  MachineSid: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+                State ? L"SPOOFED" : L"ORIGINAL");
         else {
             wprintf(L"  MachineSid: CHANGED\n");
             ++Failures;
         }
     }
     if ((check_all || options->WinId) && g_WinId.Captured) {
-        int WinIdFailures = rs_winid_verify(&g_WinId, require_original);
+        int Matched = side == RS_SIDE_ANY ? Hint : side;
+        int WinIdFailures = rs_winid_verify(&g_WinId, Matched);
+        if (WinIdFailures && side == RS_SIDE_ANY) {
+            Matched = Hint == RS_SIDE_ORIGINAL ? RS_SIDE_SPOOF :
+                RS_SIDE_ORIGINAL;
+            WinIdFailures = rs_winid_verify(&g_WinId, Matched);
+        }
         if (WinIdFailures) {
             wprintf(L"  Windows install identity: CHANGED\n");
             Failures += WinIdFailures;
         } else {
             wprintf(L"  Windows install identity: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+                rs_side_label(side, Matched));
         }
     }
     if ((check_all || options->Monitor) && g_MonitorCount) {
+        int Matched = side == RS_SIDE_ANY ? Hint : side;
         int MonitorFailures = rs_monitor_verify(g_MonitorItems,
-            g_MonitorCount, require_original);
+            g_MonitorCount, Matched);
+        if (MonitorFailures && side == RS_SIDE_ANY) {
+            Matched = Hint == RS_SIDE_ORIGINAL ? RS_SIDE_SPOOF :
+                RS_SIDE_ORIGINAL;
+            MonitorFailures = rs_monitor_verify(g_MonitorItems,
+                g_MonitorCount, Matched);
+        }
         if (MonitorFailures) {
             wprintf(L"  Monitor EDID: CHANGED\n");
             Failures += MonitorFailures;
         } else {
-            wprintf(L"  Monitor EDID: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+            wprintf(L"  Monitor EDID: %s\n", rs_side_label(side, Matched));
         }
     }
 
     if ((check_all || options->BiosRegistry) && g_Bios.Captured) {
+        int Matched = side == RS_SIDE_ANY ? Hint : side;
+        int BiosRegistryFailures;
         ZeroMemory(Error, sizeof(Error));
-        if (rs_bios_verify_registry(&g_Bios, require_original,
-                Error, _countof(Error))) {
+        BiosRegistryFailures = rs_bios_verify_registry(&g_Bios, Matched,
+            Error, _countof(Error));
+        if (BiosRegistryFailures && side == RS_SIDE_ANY) {
+            Matched = Hint == RS_SIDE_ORIGINAL ? RS_SIDE_SPOOF :
+                RS_SIDE_ORIGINAL;
+            ZeroMemory(Error, sizeof(Error));
+            BiosRegistryFailures = rs_bios_verify_registry(&g_Bios, Matched,
+                Error, _countof(Error));
+        }
+        if (BiosRegistryFailures) {
             wprintf(L"  BIOS registry identity: CHANGED\n");
             ++Failures;
         } else {
             wprintf(L"  BIOS registry identity: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+                rs_side_label(side, Matched));
         }
     }
     if ((check_all || options->Firmware) && g_Bios.Captured) {
         UCHAR* Firmware = NULL;
         DWORD FirmwareSize = 0;
         DWORD FirmwareTable = 0;
+        int Matched = side == RS_SIDE_ANY ? Hint : side;
         int BiosFailures = 1;
         Firmware = (UCHAR*)rs_read_firmware(&FirmwareSize);
         if (Firmware && rs_firmware_valid(Firmware, FirmwareSize,
                 &FirmwareTable)) {
             ZeroMemory(Error, sizeof(Error));
             BiosFailures = rs_bios_verify_raw(&g_Bios, Firmware + 8,
-                FirmwareTable, require_original, Error, _countof(Error));
+                FirmwareTable, Matched, Error, _countof(Error));
+            if (BiosFailures && side == RS_SIDE_ANY) {
+                Matched = Hint == RS_SIDE_ORIGINAL ? RS_SIDE_SPOOF :
+                    RS_SIDE_ORIGINAL;
+                ZeroMemory(Error, sizeof(Error));
+                BiosFailures = rs_bios_verify_raw(&g_Bios, Firmware + 8,
+                    FirmwareTable, Matched, Error, _countof(Error));
+            }
         }
         free(Firmware);
         if (BiosFailures) {
             wprintf(L"  SMBIOS identity: CHANGED\n");
             ++Failures;
         } else {
-            wprintf(L"  SMBIOS identity: %s\n",
-                require_original ? L"ORIGINAL" : L"SPOOFED");
+            wprintf(L"  SMBIOS identity: %s\n", rs_side_label(side, Matched));
         }
     }
 
@@ -1702,7 +1763,7 @@ static int rs_selftest(void)
     if (!Length || Length >= _countof(Temp))
         return 0;
     _snwprintf_s(Path, _countof(Path), _TRUNCATE,
-        L"%sFeloniousSpoofer-selftest-%lu.dat", Temp, GetCurrentProcessId());
+        L"%sMidnight-selftest-%lu.dat", Temp, GetCurrentProcessId());
     ZeroMemory(&Backup, sizeof(Backup));
     Backup.Registry[0].Captured = 1;
     Backup.Registry[0].Exists = 1;
@@ -1757,6 +1818,8 @@ int wmain(int argc, wchar_t** argv)
     int Failures = 0;
     int Index;
 
+    _setmode(_fileno(stdout), _O_U8TEXT);
+    _setmode(_fileno(stderr), _O_U8TEXT);
     ZeroMemory(&Options, sizeof(Options));
     ZeroMemory(&Backup, sizeof(Backup));
     Options.Disk = 1;
@@ -1866,7 +1929,7 @@ int wmain(int argc, wchar_t** argv)
             return 2;
         Failures = rs_apply(&Options, &Backup);
         wprintf(L"\nApply finished with %d issue(s). Verification:\n", Failures);
-        Failures += rs_verify(&Backup, 0, &Options, 0);
+        Failures += rs_verify(&Backup, RS_SIDE_SPOOF, &Options, 0);
     } else if (!_wcsicmp(argv[1], L"verify")) {
         if (!rs_load_backup(&Backup, 0))
             return 2;
@@ -1874,7 +1937,7 @@ int wmain(int argc, wchar_t** argv)
             !rs_load_gpu(1) || !rs_load_monitor(1) ||
             !rs_load_winid(1))
             return 2;
-        Failures = rs_verify(&Backup, 0, &Options, 1);
+        Failures = rs_verify(&Backup, RS_SIDE_ANY, &Options, 1);
     } else if (!_wcsicmp(argv[1], L"restore")) {
         static const wchar_t* restore_names[5] = { L"nic", L"bios",
             L"gpu", L"monitor", L"winid" };
@@ -1906,7 +1969,7 @@ int wmain(int argc, wchar_t** argv)
             return 2;
         Failures = rs_restore(&Options, &Backup);
         wprintf(L"\nRestore finished with %d issue(s). Verification:\n", Failures);
-        Failures += rs_verify(&Backup, 1, &Options, 0);
+        Failures += rs_verify(&Backup, RS_SIDE_ORIGINAL, &Options, 0);
     } else {
         rs_usage();
         return 2;

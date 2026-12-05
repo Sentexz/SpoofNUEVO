@@ -117,6 +117,16 @@ namespace
 		util::log( std::string( skCrypt( "boot options at " ) ) + hex( boot )
 			+ std::string( skCrypt( " = " ) ) + hex( saved ) );
 
+		/* A wrong locator would point at unrelated .data, so sanity check the
+		 * value before clearing it. */
+		if ( saved > 0x1000u )
+		{
+			util::log_error( skCrypt( "boot options value looks implausible; "
+				"leaving the policy alone" ) );
+			shield::unload( );
+			return false;
+		}
+
 		bool cleared = saved == 0;
 		if ( !cleared )
 		{
@@ -401,4 +411,3 @@ int main( int argc, char* argv[] )
 		std::cin.get( );
 	return ok ? 0 : 1;
 }
-

@@ -3,9 +3,12 @@
 #include <dependencies/resource/shield.hxx>
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <string>
 #include <sstream>
 #include <vector>
+
+#pragma comment(lib, "bcrypt.lib")
 
 namespace
 {
@@ -31,8 +34,17 @@ namespace
 
 	std::wstring random_service_name( )
 	{
-		wchar_t name[ 32 ]{};
-		swprintf_s( name, L"%s%04X", L"RrShield", ( unsigned )( GetTickCount( ) & 0xFFFF ) );
+		BYTE random[ 8 ]{};
+		if ( BCryptGenRandom( nullptr, random, sizeof( random ),
+				BCRYPT_USE_SYSTEM_PREFERRED_RNG ) < 0 )
+		{
+			const ULONGLONG seed = GetTickCount64( ) ^ ( (ULONGLONG)GetCurrentThreadId( ) << 21 );
+			memcpy( random, &seed, sizeof( seed ) );
+		}
+		static const wchar_t alphabet[ ] = L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+		std::wstring name;
+		for ( BYTE value : random )
+			name += alphabet[ value % ( _countof( alphabet ) - 1 ) ];
 		return name;
 	}
 

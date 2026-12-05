@@ -39,10 +39,12 @@ int main(void)
         if (!valid_mac(mac) || strcmp(mac, original) == 0)
             break;
         first = (unsigned int)strtoul((char[3]){ mac[0], mac[1], 0 }, NULL, 16);
-        if ((first & 0x01) != 0 || (first & 0x02) == 0)
+        /* Unicast is mandatory.  A vendor OUI is a universal address, so the
+         * locally administered bit is expected clear. */
+        if ((first & 0x01) != 0)
             break;
     }
-    Check(index == 256, "generated MACs are valid unicast locally administered values");
+    Check(index == 256, "generated MACs are valid unicast values");
     Check(strcmp(mac, original) != 0, "generated MAC differs from original");
     Check(RS_NIC_MAX >= 8, "NIC backup capacity supports multiple adapters");
 

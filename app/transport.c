@@ -3,18 +3,25 @@
  * Lesson: the driver is mapped on demand and authenticated with a key. Every
  * request is a fixed-size message; a closed transport returns a specific status
  * so callers can tell "not mapped yet" from "rejected".
+ *
+ * The driver is normally loaded as a signed kernel service: Easy Anti-Cheat
+ * refuses to start while Driver Signature Enforcement is patched off, which is
+ * exactly what a manual mapper leaves behind. The mapper stays as a fallback.
  */
 #include "transport.h"
 #include "resources.h"
+#include <identity.h>
 #include <winternl.h>
+#include <winsvc.h>
 #include <stdio.h>
 #include <string.h>
 #include <sddl.h>
 #include <aclapi.h>
 
-#define RS_MAPPER_NAME L"FeloniousSpooferG25Mapper.exe"
-#define RS_DRIVER_NAME L"felonious.sys"
+#define RS_MAPPER_NAME RT_NAME_BASE L"Mapper.exe"
+#define RS_DRIVER_NAME RT_NAME_BASE L".sys"
 #define RS_CONFIG_NAME L"kd2.cfg"
+#define RS_SERVICE_NAME RT_NAME_BASE
 
 typedef NTSTATUS(WINAPI* RS_NTCREATEFILE)(PHANDLE, ACCESS_MASK,
     POBJECT_ATTRIBUTES, PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG,
@@ -25,6 +32,9 @@ typedef NTSTATUS(WINAPI* RS_NTIOCTL)(HANDLE, HANDLE, PVOID, PVOID,
 static HANDLE g_Device = NULL;
 static RS_NTIOCTL g_Ioctl = NULL;
 static ULONG g_Key = 0;
+static LONG g_OpenStatus = 0;
+static int g_ProbeFailed = 0;
+static int g_CiReported = 0;
 
 static void rs_join(const wchar_t* base, const wchar_t* leaf,
     wchar_t* output, size_t capacity)
@@ -43,7 +53,7 @@ int rs_state_directory(wchar_t* output, size_t capacity)
     DWORD Length = GetEnvironmentVariableW(L"ProgramData", Base, _countof(Base));
     if (!Length || Length >= _countof(Base))
         wcsncpy_s(Base, _countof(Base), L"C:\\ProgramData", _TRUNCATE);
-    _snwprintf_s(output, capacity, _TRUNCATE, L"%s\\FeloniousSpoofer", Base);
+    _snwprintf_s(output, capacity, _TRUNCATE, L"%s\\" RT_NAME_BASE, Base);
     if (!rs_make_directory(output))
         return 0;
     {
@@ -168,7 +178,7 @@ int rs_driver_open(void)
         NTSTATUS Status;
 
         _snwprintf_s(Path, _countof(Path), _TRUNCATE,
-            Attempt ? L"\\Device\\FeloniousSpooferG25%lu" : L"\\Device\\FeloniousSpooferG25", Attempt);
+            Attempt ? L"\\Device\\" RT_NAME_BASE L"%lu" : L"\\Device\\" RT_NAME_BASE, Attempt);
         Name.Buffer = Path;
         Name.Length = (USHORT)(wcslen(Path) * sizeof(wchar_t));
         Name.MaximumLength = (USHORT)(Name.Length + sizeof(wchar_t));
@@ -177,12 +187,15 @@ int rs_driver_open(void)
         Status = Create(&Device, GENERIC_READ | GENERIC_WRITE, &Attributes,
             &StatusBlock, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
             FILE_OPEN, 0, NULL, 0);
+        g_OpenStatus = Status;
         if (Status < 0 || !Device)
             continue;
         if (rs_probe_handle(Device)) {
             g_Device = Device;
+            g_ProbeFailed = 0;
             return 1;
         }
+        g_ProbeFailed = 1;
         CloseHandle(Device);
     }
     g_Ioctl = NULL;
@@ -214,6 +227,131 @@ static int rs_write_resource(int resource, const wchar_t* path)
         FlushFileBuffers(File);
     CloseHandle(File);
     return Ok != 0;
+}
+
+static int rs_driver_target(wchar_t* output, size_t capacity)
+{
+    wchar_t Windows[MAX_PATH];
+    if (!GetWindowsDirectoryW(Windows, _countof(Windows)))
+        return 0;
+    _snwprintf_s(output, capacity, _TRUNCATE,
+        L"%s\\System32\\drivers\\" RT_NAME_BASE L".sys", Windows);
+    return 1;
+}
+
+/* Loads the driver as a signed kernel service. This is the path that leaves
+ * Driver Signature Enforcement untouched, which is what Easy Anti-Cheat wants. */
+static int rs_service_load(wchar_t* error, size_t error_capacity)
+{
+    wchar_t Target[MAX_PATH * 2];
+    SC_HANDLE Manager;
+    SC_HANDLE Service;
+    SERVICE_STATUS Status;
+    DWORD Code;
+    ULONG Attempt;
+
+    if (!rs_driver_target(Target, _countof(Target))) {
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"Could not resolve the driver directory.");
+        return 0;
+    }
+    /* A stale copy is tolerated: the image may be in use by a running service. */
+    if (!rs_write_resource(RS_RCDATA_DRIVER, Target) &&
+        GetFileAttributesW(Target) == INVALID_FILE_ATTRIBUTES) {
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"Could not stage the signed driver in System32\\drivers.");
+        return 0;
+    }
+    Manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    if (!Manager) {
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"OpenSCManager failed (%lu).", GetLastError());
+        return 0;
+    }
+    Service = OpenServiceW(Manager, RS_SERVICE_NAME,
+        SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
+    if (Service)
+        ChangeServiceConfigW(Service, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
+            SERVICE_NO_CHANGE, Target, NULL, NULL, NULL, NULL, NULL, NULL);
+    else {
+        Service = CreateServiceW(Manager, RS_SERVICE_NAME, RS_SERVICE_NAME,
+            SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG,
+            SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
+            Target, NULL, NULL, NULL, NULL, NULL);
+        if (!Service && GetLastError() == ERROR_SERVICE_EXISTS)
+            Service = OpenServiceW(Manager, RS_SERVICE_NAME,
+                SERVICE_START | SERVICE_QUERY_STATUS);
+    }
+    if (!Service) {
+        Code = GetLastError();
+        CloseServiceHandle(Manager);
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"Could not register the driver service (%lu).", Code);
+        return 0;
+    }
+
+    ZeroMemory(&Status, sizeof(Status));
+    if (!StartServiceW(Service, 0, NULL)) {
+        Code = GetLastError();
+        if (Code != ERROR_SERVICE_ALREADY_RUNNING) {
+            QueryServiceStatus(Service, &Status);
+            CloseServiceHandle(Service);
+            CloseServiceHandle(Manager);
+            _snwprintf_s(error, error_capacity, _TRUNCATE,
+                L"The driver service did not start (%lu, state %lu, exit 0x%08lX). "
+                L"The image must be signed and test signing must be on.",
+                Code, Status.dwCurrentState, Status.dwWin32ExitCode);
+            return 0;
+        }
+    }
+    for (Attempt = 0; Attempt < 25; ++Attempt) {
+        if (QueryServiceStatus(Service, &Status) &&
+            Status.dwCurrentState == SERVICE_RUNNING)
+            break;
+        if (Status.dwCurrentState == SERVICE_STOPPED)
+            break;
+        Sleep(200);
+    }
+    CloseServiceHandle(Service);
+    CloseServiceHandle(Manager);
+    if (Status.dwCurrentState != SERVICE_RUNNING) {
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"The driver service stopped while loading (state %lu, exit 0x%08lX). "
+            L"Check the signature and test signing.",
+            Status.dwCurrentState, Status.dwWin32ExitCode);
+        return 0;
+    }
+    return 1;
+}
+
+/* Best effort: a mapper-loaded driver has no service and this is a no-op. */
+static void rs_service_unload(void)
+{
+    SC_HANDLE Manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    SC_HANDLE Service;
+    SERVICE_STATUS Status;
+    ULONG Attempt;
+
+    if (!Manager)
+        return;
+    Service = OpenServiceW(Manager, RS_SERVICE_NAME,
+        SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (!Service) {
+        CloseServiceHandle(Manager);
+        return;
+    }
+    ZeroMemory(&Status, sizeof(Status));
+    if (ControlService(Service, SERVICE_CONTROL_STOP, &Status)) {
+        for (Attempt = 0; Attempt < 25; ++Attempt) {
+            if (!QueryServiceStatus(Service, &Status) ||
+                Status.dwCurrentState == SERVICE_STOPPED)
+                break;
+            Sleep(200);
+        }
+        DeleteService(Service);
+    }
+    CloseServiceHandle(Service);
+    CloseServiceHandle(Manager);
 }
 
 static void rs_print_mapper_log(const wchar_t* path)
@@ -309,20 +447,85 @@ static int rs_extract_and_map(wchar_t* error, size_t error_capacity)
     return 1;
 }
 
+/* Reports the code integrity bit once per session. Without this, a failed clean
+ * shows up only as a 30007 from the game with no clue which step broke. */
+static void rs_report_ci(void)
+{
+    RS_KEY_REQUEST Request;
+    RS_STATUS_REPLY Reply;
+    ULONG Information = 0;
+    LONG Status;
+
+    if (g_CiReported || !g_Device || !g_Ioctl)
+        return;
+    g_CiReported = 1;
+    ZeroMemory(&Request, sizeof(Request));
+    Request.Key = g_Key;
+    ZeroMemory(&Reply, sizeof(Reply));
+    Status = rs_raw_ioctl(g_Device, RT_OP_STATUS, &Request, sizeof(Request),
+        &Reply, sizeof(Reply), &Information);
+    if (Status < 0 || Information != sizeof(Reply)) {
+        fwprintf(stderr,
+            L"  Code integrity: state unavailable (0x%08lX)\n", (ULONG)Status);
+        return;
+    }
+    if (Reply.CiActive)
+        fwprintf(stderr,
+            L"  Code integrity: test signing bit cleared (0x%08lX).\n",
+            (ULONG)Reply.CiCleanStatus);
+    else
+        fwprintf(stderr,
+            L"  Code integrity: test signing bit STILL SET (clean=0x%08lX); "
+            L"EAC will answer 30007.\n", (ULONG)Reply.CiCleanStatus);
+}
+
 int rs_driver_ensure(wchar_t* error, size_t error_capacity)
 {
+    wchar_t ServiceError[512];
     ULONG Attempt;
-    if (rs_driver_open())
+
+    if (rs_driver_open()) {
+        rs_report_ci();
         return 1;
-    if (!rs_extract_and_map(error, error_capacity))
+    }
+
+    ZeroMemory(ServiceError, sizeof(ServiceError));
+    if (rs_service_load(ServiceError, _countof(ServiceError))) {
+        for (Attempt = 0; Attempt < 25; ++Attempt) {
+            if (rs_driver_open()) {
+                rs_report_ci();
+                return 1;
+            }
+            Sleep(200);
+        }
+        _snwprintf_s(error, error_capacity, _TRUNCATE,
+            L"The driver service is running but its device never answered "
+            L"(create=0x%08lX, probe_failed=%d).", (ULONG)g_OpenStatus,
+            g_ProbeFailed);
         return 0;
+    }
+
+    fwprintf(stderr, L"  Signed service load failed, falling back to the mapper: %s\n",
+        ServiceError);
+
+    {
+        wchar_t MapperError[512];
+        ZeroMemory(MapperError, sizeof(MapperError));
+        if (!rs_extract_and_map(MapperError, _countof(MapperError))) {
+            _snwprintf_s(error, error_capacity, _TRUNCATE,
+                L"service: %s | mapper: %s", ServiceError, MapperError);
+            return 0;
+        }
+    }
     for (Attempt = 0; Attempt < 25; ++Attempt) {
-        if (rs_driver_open())
+        if (rs_driver_open()) {
+            rs_report_ci();
             return 1;
+        }
         Sleep(200);
     }
     _snwprintf_s(error, error_capacity, _TRUNCATE,
-        L"The standalone driver did not answer its authenticated probe.");
+        L"The mapped driver did not answer its authenticated probe.");
     return 0;
 }
 
@@ -389,6 +592,7 @@ void rs_driver_close(void)
         CloseHandle(g_Device);
     g_Device = NULL;
     g_Ioctl = NULL;
+    g_CiReported = 0;
 }
 
 static void rs_print_smbios_diagnostics(void)
@@ -524,5 +728,6 @@ int rs_driver_disable(void)
     Status = rs_raw_ioctl(g_Device, RT_OP_DISABLE, &Request, sizeof(Request),
         NULL, 0, NULL);
     rs_driver_close();
+    rs_service_unload();
     return Status >= 0;
 }

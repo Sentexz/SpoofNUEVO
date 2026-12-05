@@ -1,3 +1,10 @@
+/* nic.h - network identity.
+ *
+ * Lesson: the MAC is only part of it. A checker also reads the interface name
+ * and the device description, and a restart is required for both. The restart
+ * must resolve the adapter's current name from its GUID, because the name may
+ * already have been replaced.
+ */
 #ifndef RS_NIC_H_INCLUDED
 #define RS_NIC_H_INCLUDED
 
@@ -11,6 +18,7 @@ extern "C" {
 
 #define RS_NIC_MAX 16
 #define RS_NIC_DATA_CAP 256
+#define RS_NIC_DESC_CAP 128
 
 typedef struct _RS_NIC_STATE {
     ULONG Captured;
@@ -30,8 +38,15 @@ typedef struct _RS_NIC_STATE {
     WCHAR NameKeyPath[512];
     WCHAR OriginalName[128];
     WCHAR SpoofedName[128];
-    WCHAR OriginalDesc[128];
-    WCHAR SpoofedDesc[128];
+    WCHAR OriginalDesc[RS_NIC_DESC_CAP];
+    WCHAR SpoofedDesc[RS_NIC_DESC_CAP];
+    /* Cached PnP properties: what Get-NetAdapter and Device Manager show. The
+     * class key DriverDesc alone changes nothing on screen. */
+    ULONG PropCaptured;
+    ULONG PropApplied;
+    WCHAR Instance[256];
+    WCHAR OriginalDeviceDesc[RS_NIC_DESC_CAP];
+    WCHAR OriginalFriendly[RS_NIC_DESC_CAP];
 } RS_NIC_STATE;
 
 int rs_nic_load(const wchar_t* path, RS_NIC_STATE* items, ULONG* count);

@@ -1,8 +1,10 @@
-/* Standalone FeloniousSpoofer identity.  Shared by the app, driver and mapper copy.
- * This is intentionally different from the RobRun AIO identity. */
+/* Standalone identity.  Shared by the app, driver and mapper copy.
+ * Change RT_NAME_BASE to rename the device, the driver object, the service and
+ * the dropped image at once.  Keep it under 32 characters. */
 #ifndef FELONIOUS_IDENTITY_H
 #define FELONIOUS_IDENTITY_H
 
+#define RT_NAME_BASE    L"Midnight"
 #define RT_ID_SEED      0x52A91C7BUL
 #define RT_KEY_SALT     0x19D4E72BUL
 #define RT_NAME_STEP    0x1DUL

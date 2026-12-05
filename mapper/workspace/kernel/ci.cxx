@@ -262,6 +262,73 @@ namespace
 		VirtualFree( buffer, 0, MEM_RELEASE );
 		return found;
 	}
+
+	/* Windows 10 has no CiPolicy section.  The option dword is assembled by
+	 * CiInitialize as a read-modify-write on a .data global:
+	 *     mov eax, [rip+d1] / or eax, imm / mov [rip+d2], eax
+	 * with d1 and d2 resolving to the same address.  Follow that shape and
+	 * only accept targets whose on-disk value is small enough to be options. */
+	uint64_t locate_rmw_options( const std::vector<uint8_t>& image,
+		const std::vector<section>& sections )
+	{
+		for ( size_t i = 0; i + 0x20 < image.size( ); ++i )
+		{
+			if ( image[ i ] != 0x8B || image[ i + 1 ] != 0x05 )
+				continue;
+
+			uint32_t here = 0;
+			if ( !offset_to_rva( sections, i, &here ) )
+				continue;
+			const section* code = owner_of( sections, here );
+			if ( !code || !section_holds_code( *code ) )
+				continue;
+
+			uint32_t read_next = 0;
+			if ( !offset_to_rva( sections, i + 6, &read_next ) )
+				continue;
+			const uint64_t target =
+				( uint64_t )( ( int64_t )read_next + *(const int32_t*)( image.data( ) + i + 2 ) );
+			if ( target > 0xFFFFFFFFull )
+				continue;
+
+			const section* data = owner_of( sections, (uint32_t)target );
+			if ( !data || !section_is_writable( *data ) )
+				continue;
+
+			size_t data_offset = 0;
+			if ( !rva_to_offset( sections, (uint32_t)target, &data_offset ) )
+				continue;
+			if ( data_offset + 4 > image.size( ) )
+				continue;
+			/* Retail options are a handful of bits. */
+			if ( *(const uint32_t*)( image.data( ) + data_offset ) > 0x1000u )
+				continue;
+
+			bool saw_or = false;
+			const size_t window = min( i + 0x18, image.size( ) - 6 );
+			for ( size_t j = i + 6; j < window; ++j )
+			{
+				if ( image[ j ] == 0x83 && image[ j + 1 ] == 0xC8 )
+					saw_or = true;
+				if ( image[ j ] != 0x89 || image[ j + 1 ] != 0x05 )
+					continue;
+
+				uint32_t store_next = 0;
+				if ( !offset_to_rva( sections, j + 6, &store_next ) )
+					continue;
+				const uint64_t store_target = ( uint64_t )( ( int64_t )store_next
+					+ *(const int32_t*)( image.data( ) + j + 2 ) );
+				if ( store_target != target || !saw_or )
+					continue;
+
+				const uint64_t base = module_base( "ci.dll" );
+				if ( !base )
+					return 0;
+				return base + target;
+			}
+		}
+		return 0;
+	}
 }
 
 namespace ci
@@ -376,15 +443,19 @@ namespace ci
 
 		const section* policy = find_section( sections, "CiPolicy" );
 		if ( !policy )
-			return 0;
+		{
+			/* Windows 10 keeps the option dword in .data. */
+			const uint64_t found = locate_rmw_options( image, sections );
+			return found ? found : locate_options( );
+		}
 
 		uint32_t initialize_rva = 0;
 		if ( !find_export( image, sections, "CiInitialize", &initialize_rva ) )
-			return 0;
+			return locate_rmw_options( image, sections );
 
 		size_t start = 0;
 		if ( !rva_to_offset( sections, initialize_rva, &start ) )
-			return 0;
+			return locate_rmw_options( image, sections );
 
 		/* The exported entry is a thin wrapper that calls the real body, so
 		 * the store can be a few KB past the export.  Scan to the end of the
@@ -415,7 +486,7 @@ namespace ci
 				return 0;
 			return base + target;
 		}
-		return 0;
+		return locate_rmw_options( image, sections );
 	}
 
 	uint32_t restore_value( )
@@ -428,4 +499,3 @@ namespace ci
 		return (uint32_t)wcstoul( configured.c_str( ), nullptr, 0 );
 	}
 }
-

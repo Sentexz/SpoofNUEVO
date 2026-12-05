@@ -412,6 +412,12 @@ int rs_bios_apply_registry(RS_BIOS_STATE* state, wchar_t* error,
     return failures;
 }
 
+/* The values under HARDWARE\DESCRIPTION are rebuilt from the firmware table at
+ * every boot, so they are frequently already original even though the journal
+ * still marks them applied. Anything already original is therefore accepted and
+ * cleared, and the recorded original is written only when the live value is not
+ * it; requiring the spoofed value first would leave every rebuilt value behind
+ * with a false "changed" notice. */
 int rs_bios_restore_registry(RS_BIOS_STATE* state, wchar_t* error,
     size_t error_capacity)
 {
@@ -420,19 +426,50 @@ int rs_bios_restore_registry(RS_BIOS_STATE* state, wchar_t* error,
 
     for (index = 0; index < RS_BIOS_FIELD_COUNT; ++index) {
         RS_BIOS_FIELD_STATE* field = &state->Field[index];
-        if (!field->RegCaptured || !field->RegApplied)
+        UCHAR data[sizeof(field->RegData)];
+        DWORD size;
+        if (!field->RegCaptured)
             continue;
-        if (!rs_bios_reg_matches(index, 1, field->RegReplacement)) {
-            fwprintf(stderr, L"  BIOS %ls registry value changed; left unchanged.\n",
-                kNames[index]);
-            ++failures;
+
+        if (field->RegExists ?
+                rs_bios_reg_matches(index, 1, field->RegCurrent) :
+                rs_bios_reg_matches(index, 0, NULL)) {
+            field->RegApplied = 0;
             continue;
         }
-        if (!rs_bios_write_reg(index, field->RegExists, field->RegData,
-                field->RegDataSize) ||
-            (field->RegExists ?
-             !rs_bios_reg_matches(index, 1, field->RegCurrent) :
-             !rs_bios_reg_matches(index, 0, NULL))) {
+
+        if (!field->RegExists) {
+            if (!rs_bios_write_reg(index, 0, NULL, 0) ||
+                !rs_bios_reg_matches(index, 0, NULL)) {
+                fwprintf(stderr, L"  BIOS %ls restore failed.\n",
+                    kNames[index]);
+                ++failures;
+                continue;
+            }
+            field->RegApplied = 0;
+            continue;
+        }
+
+        size = field->RegDataSize;
+        if (size == 0 || size > sizeof(field->RegData)) {
+            size_t length = strlen(field->RegCurrent);
+            size_t offset;
+            if (length + 1 > sizeof(data) / sizeof(WCHAR)) {
+                fwprintf(stderr, L"  BIOS %ls restore failed.\n",
+                    kNames[index]);
+                ++failures;
+                continue;
+            }
+            for (offset = 0; offset <= length; ++offset)
+                ((WCHAR*)data)[offset] =
+                    (WCHAR)(UCHAR)field->RegCurrent[offset];
+            size = (DWORD)((length + 1) * sizeof(WCHAR));
+        } else {
+            memcpy(data, field->RegData, size);
+        }
+
+        if (!rs_bios_write_reg(index, 1, data, size) ||
+            !rs_bios_reg_matches(index, 1, field->RegCurrent)) {
             fwprintf(stderr, L"  BIOS %ls restore failed.\n", kNames[index]);
             ++failures;
             continue;

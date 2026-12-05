@@ -2,6 +2,7 @@
 #include "resources.h"
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 #include <stdio.h>
@@ -110,14 +111,14 @@ static void gui_log_bytes(const char* bytes, DWORD length)
     int Count;
     if (!length)
         return;
-    Count = MultiByteToWideChar(CP_OEMCP, 0, bytes, (int)length, NULL, 0);
+    Count = MultiByteToWideChar(CP_UTF8, 0, bytes, (int)length, NULL, 0);
     if (Count <= 0)
         return;
     Wide = (wchar_t*)HeapAlloc(GetProcessHeap(), 0,
         (SIZE_T)(Count + 1) * sizeof(wchar_t));
     if (!Wide)
         return;
-    MultiByteToWideChar(CP_OEMCP, 0, bytes, (int)length, Wide, Count);
+    MultiByteToWideChar(CP_UTF8, 0, bytes, (int)length, Wide, Count);
     Wide[Count] = 0;
     gui_log(Wide);
     HeapFree(GetProcessHeap(), 0, Wide);
@@ -296,7 +297,7 @@ static void gui_apply(void)
     _snwprintf_s(Confirmation, _countof(Confirmation), _TRUNCATE,
         L"Apply the selected identity vectors?\r\n\r\n"
         L"Originals and replacements are saved to:\r\n"
-        L"%%ProgramData%%\\FeloniousSpoofer\\backup.dat\r\n\r\n"
+        L"%%ProgramData%%\\Midnight\\backup.dat\r\n\r\n"
         L"Network adapters and monitors will restart briefly. GPU spoofing is "
         L"the OS registry layer; monitor EDID uses the documented override. "
         L"On a live system volume, the validated boot sector "
@@ -413,6 +414,20 @@ static void gui_font(HWND control, HFONT font)
         SendMessageW(control, WM_SETFONT, (WPARAM)font, TRUE);
 }
 
+/* Fonts are recreated whenever the DPI changes, so every control has to be
+ * re-pointed at the new handles. */
+static void gui_apply_fonts(void)
+{
+    ULONG Index;
+    for (Index = 0; Index < _countof(g_ActionButtons); ++Index)
+        gui_font(GetDlgItem(g_Window, g_ActionButtons[Index]), g_ButtonFont);
+    for (Index = 0; Index < _countof(g_VectorButtons); ++Index)
+        gui_font(GetDlgItem(g_Window, g_VectorButtons[Index]), g_BodyFont);
+    gui_font(g_Drive, g_NormalFont);
+    gui_font(g_Log, g_LogFont);
+    gui_font(g_Status, g_SmallFont);
+}
+
 static HWND gui_control(DWORD style, const wchar_t* className,
     const wchar_t* text, int x, int y, int width, int height, int id)
 {
@@ -492,7 +507,6 @@ static void gui_layout(void)
 
 static int gui_create(HWND window)
 {
-    int Row;
     ULONG Index;
 
     g_Window = window;
@@ -533,9 +547,7 @@ static int gui_create(HWND window)
         L"READY - START WITH SCAN OR SELF-TEST", 0, 0, 100, 22, ID_STATUS);
     gui_font(g_Status, g_SmallFont);
 
-    Row = 0;
-    UNREFERENCED_PARAMETER(Row);
-
+    gui_apply_fonts();
     EnableWindow(g_Drive, FALSE);
     EnableWindow(g_AllowSystem, FALSE);
     gui_layout();
@@ -972,6 +984,7 @@ static LRESULT CALLBACK gui_wndproc(HWND window, UINT message,
     case WM_DPICHANGED:
         g_Dpi = HIWORD(wparam);
         gui_make_fonts();
+        gui_apply_fonts();
         {
             RECT* Suggested = (RECT*)lparam;
             SetWindowPos(window, NULL, Suggested->left, Suggested->top,
@@ -1051,9 +1064,9 @@ static LRESULT CALLBACK gui_wndproc(HWND window, UINT message,
     case WM_DESTROY:
         KillTimer(window, RS_GUI_HOVER_TIMER);
         {
-            HFONT* Fonts[] = { &g_TitleFont, &g_HeroFont, &g_SectionFont,
-                &g_ButtonFont, &g_SmallFont, &g_MonoFont, &g_EyebrowFont,
-                &g_LogFont };
+            HFONT* Fonts[] = { &g_NormalFont, &g_TitleFont, &g_HeroFont,
+                &g_SectionFont, &g_ButtonFont, &g_BodyFont, &g_SmallFont,
+                &g_MonoFont, &g_EyebrowFont, &g_LogFont };
             ULONG Index;
             for (Index = 0; Index < _countof(Fonts); ++Index) {
                 if (*Fonts[Index]) {
@@ -1062,7 +1075,6 @@ static LRESULT CALLBACK gui_wndproc(HWND window, UINT message,
                 }
             }
         }
-        g_NormalFont = NULL;
         if (g_Logo) {
             DeleteObject(g_Logo);
             g_Logo = NULL;
@@ -1072,6 +1084,41 @@ static LRESULT CALLBACK gui_wndproc(HWND window, UINT message,
     default:
         return DefWindowProcW(window, message, wparam, lparam);
     }
+}
+
+static int gui_elevated(void)
+{
+    HANDLE Token = NULL;
+    TOKEN_ELEVATION Elevation;
+    DWORD Size = sizeof(Elevation);
+    int Result = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &Token)) {
+        if (GetTokenInformation(Token, TokenElevation, &Elevation,
+                sizeof(Elevation), &Size))
+            Result = Elevation.TokenIsElevated != 0;
+        CloseHandle(Token);
+    }
+    return Result;
+}
+
+static int gui_relaunch_elevated(void)
+{
+    wchar_t Path[MAX_PATH * 2];
+    SHELLEXECUTEINFOW Info;
+    if (!GetModuleFileNameW(NULL, Path, _countof(Path)))
+        return 0;
+    ZeroMemory(&Info, sizeof(Info));
+    Info.cbSize = sizeof(Info);
+    Info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    Info.lpVerb = L"runas";
+    Info.lpFile = Path;
+    Info.lpParameters = L"--gui";
+    Info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&Info))
+        return 0;
+    if (Info.hProcess)
+        CloseHandle(Info.hProcess);
+    return 1;
 }
 
 int rs_gui_run(HINSTANCE instance)
@@ -1089,6 +1136,16 @@ int rs_gui_run(HINSTANCE instance)
     Controls.dwSize = sizeof(Controls);
     Controls.dwICC = ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES;
     InitCommonControlsEx(&Controls);
+
+    if (!gui_elevated()) {
+        if (gui_relaunch_elevated())
+            return 0;
+        MessageBoxW(NULL,
+            L"Administrator rights are required. Right-click the executable "
+            L"and choose Run as administrator.",
+            L"Felonious Spoofer", MB_ICONERROR | MB_OK);
+        return 1;
+    }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     gui_load_font_resource(RS_RCDATA_FONT_DISPLAY);

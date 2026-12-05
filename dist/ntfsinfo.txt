@@ -1,0 +1,24 @@
+N£mero de serie de volumen NTFS:        0xf29004337a8fb59a
+Versi¢n NTFS:                3.1
+Versi¢n LFS:                2.0
+Total de sectores:                466.882.559  (222,6 GB)
+Total de cl£steres:                 58.360.319  (222,6 GB)
+Cl£steres disponibles:                  9.940.623  ( 37,9 GB)
+Total de cl£steres reservados:            1.641.782  (  6,3 GB)
+Reservado para la reserva de almacenamiento:       1.630.374  (  6,2 GB)
+Bytes por sector:                512
+Bytes por sector f¡sico:        512
+Bytes por cl£ster:                4096
+Bytes por segmento FileRecord:  1024
+Cl£steres por segmento FileRecord:  0
+Longitud v lida de datos de MFT:            1,21 GB
+LCN de inicio de MFT:                   0x00000000000c0000
+LCN de inicio de MFT2:                   0x0000000000000002
+Inicio de zona MFT:                   0x0000000001dadca0
+Fin de zona MFT:                   0x0000000001dba4c0
+Tama¤o de zona MFT:                   200,13 MB
+Recuento m ximo de extensiones de recorte por dispositivo:     512
+Recuento m ximo de bytes de recorte por dispositivo:       0xffffffff
+Recuento m ximo de extensiones de recorte por volumen:     62
+Recuento m ximo de bytes de recorte por volumen:       0x40000000
+Identificador de Administrador de recursos:      1CC28B47-2A10-11F1-B14D-9E866CB8C61A

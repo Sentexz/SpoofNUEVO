@@ -4,7 +4,7 @@
 
 #include "identity.h"
 
-#define RS_PROTOCOL_VERSION 26UL
+#define RS_PROTOCOL_VERSION 27UL
 #define RS_PROBE_MAGIC     0x52535046UL /* RSPF */
 #define RS_REPLY_MAGIC     0x5253504FUL /* RSPO */
 #define RS_SERIAL_CAP      64UL
@@ -188,6 +188,11 @@ typedef struct _RS_STATUS_REPLY {
     ULONG FirmwareBufferLength;
     ULONG NicFilters;
     ULONG NicAttachFailures;
+    /* El bit de test signing en g_CiOptions.  El apply lo consulta para avisar
+     * cuando la limpieza no pudo hacerse: sin ella EAC responde 30007 y el
+     * sintoma no diria nada por si solo. */
+    LONG  CiCleanStatus;
+    ULONG CiActive;
 } RS_STATUS_REPLY, *PRS_STATUS_REPLY;
 #pragma pack(pop)
 
@@ -202,6 +207,6 @@ C_ASSERT(sizeof(RS_NIC_ENTRY) == 136);
 C_ASSERT(sizeof(RS_NIC_REQUEST) == 2188);
 C_ASSERT(sizeof(RS_GPU_REQUEST) == 648);
 C_ASSERT(sizeof(RS_GPU_REPLY) == 32);
-C_ASSERT(sizeof(RS_STATUS_REPLY) == 396);
+C_ASSERT(sizeof(RS_STATUS_REPLY) == 404);
 
 #endif /* FELONIOUS_PROTOCOL_H */

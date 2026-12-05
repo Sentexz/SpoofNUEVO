@@ -1,6 +1,9 @@
 #include <windows.h>
 #include "resources.h"
-RS_RCDATA_MAPPER RCDATA "..\\mapper\\build\\kdmapper.exe"
+
+1 24 "app.manifest"
+
+RS_RCDATA_MAPPER RCDATA "..\\bin\\MidnightMapper.exe"
 RS_RCDATA_DRIVER RCDATA "..\\driver\\felonious.sys"
 RS_RCDATA_FONT_DISPLAY RCDATA "brand\\BarlowCondensed-Bold.ttf"
 RS_RCDATA_FONT_DISPLAY_SEMIBOLD RCDATA "brand\\BarlowCondensed-SemiBold.ttf"
@@ -24,10 +27,10 @@ BEGIN
             VALUE "CompanyName", "Felonious Funnery\0"
             VALUE "FileDescription", "Felonious Spoofer - Identity Suite\0"
             VALUE "FileVersion", "1.0.0.0\0"
-            VALUE "InternalName", "FeloniousSpoofer\0"
+            VALUE "InternalName", "Midnight\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Felonious Funnery\0"
-            VALUE "OriginalFilename", "FeloniousSpoofer.exe\0"
-            VALUE "ProductName", "Felonious Spoofer\0"
+            VALUE "OriginalFilename", "Midnight.exe\0"
+            VALUE "ProductName", "Midnight\0"
             VALUE "ProductVersion", "1.0.0.0\0"
         END
     END

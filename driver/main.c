@@ -190,6 +190,7 @@ NTSTATUS RsShutdown(VOID)
     if (KeGetCurrentIrql() != PASSIVE_LEVEL)
         return STATUS_INVALID_DEVICE_STATE;
     InterlockedExchange(&g_Closed, 1);
+    RsCiRestore();
     RsFirmwareUnhook();
     RsWmiDetach();
     RsNicDetachAll();
@@ -208,11 +209,14 @@ NTSTATUS RsShutdown(VOID)
 
 /* Called by NtUnloadDriver on the service path.  The device is usually gone
  * already (RT_OP_DISABLE tears it down), so this only has to release the
- * filter/WMI attachments and any device that survived. */
+ * filter/WMI attachments and any device that survived.  The code integrity bit
+ * is put back here too, so an unload that skipped RT_OP_DISABLE still leaves the
+ * boot configuration looking the way the user set it. */
 static VOID RsUnload(PDRIVER_OBJECT DriverObject)
 {
     UNREFERENCED_PARAMETER(DriverObject);
     InterlockedExchange(&g_Closed, 1);
+    RsCiRestore();
     RsFirmwareUnhook();
     RsWmiDetach();
     RsNicDetachAll();
@@ -303,6 +307,8 @@ static NTSTATUS RsHandleStatus(PVOID Buffer, ULONG InputLength,
     Reply.FirmwareBufferLength = g_FirmwareBufferLength;
     Reply.NicFilters = g_NicFilters;
     Reply.NicAttachFailures = g_NicAttachFailures;
+    Reply.CiCleanStatus = g_CiCleanStatus;
+    Reply.CiActive = g_CiActive;
     RtlCopyMemory(Buffer, &Reply, sizeof(Reply));
     *Information = sizeof(Reply);
     return STATUS_SUCCESS;
@@ -401,7 +407,7 @@ static NTSTATUS RsInitialize(PDRIVER_OBJECT DriverObject,
     for (Attempt = 0; Attempt < RT_ATTEMPTS; ++Attempt) {
         WCHAR Name[48];
         RtlStringCchPrintfW(Name, RTL_NUMBER_OF(Name),
-            Attempt ? L"\\Device\\FeloniousSpooferG25%lu" : L"\\Device\\FeloniousSpooferG25", Attempt);
+            Attempt ? L"\\Device\\" RT_NAME_BASE L"%lu" : L"\\Device\\" RT_NAME_BASE, Attempt);
         RtlInitUnicodeString(&DeviceName, Name);
         Status = IoCreateDevice(DriverObject, 0, &DeviceName,
             FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE, &Device);
@@ -431,6 +437,12 @@ static NTSTATUS RsInitialize(PDRIVER_OBJECT DriverObject,
 
     g_ControlDevice = Device;
     Device->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    /* El fallo se ignora: sin la limpieza el resto del spoofer sigue sirviendo,
+     * solo que EAC volveria a dar 30007 con testsigning activo.  El estado queda
+     * en g_CiCleanStatus y el apply lo consulta por RT_OP_STATUS. */
+    RsCiClean();
+
     RsNicInitialize();
     RsWmiAttach();
     return STATUS_SUCCESS;
@@ -467,7 +479,7 @@ NTSTATUS DriverEntry(PVOID ParameterOne, PVOID ParameterTwo)
         UNICODE_STRING DriverName;
         WCHAR Name[48];
         RtlStringCchPrintfW(Name, RTL_NUMBER_OF(Name),
-            Attempt ? L"\\Driver\\FeloniousSpooferG25%lu" : L"\\Driver\\FeloniousSpooferG25", Attempt);
+            Attempt ? L"\\Driver\\" RT_NAME_BASE L"%lu" : L"\\Driver\\" RT_NAME_BASE, Attempt);
         RtlInitUnicodeString(&DriverName, Name);
         Status = IoCreateDriver(&DriverName, RsInitialize);
         if (Status != STATUS_OBJECT_NAME_COLLISION)

@@ -513,6 +513,14 @@ static int rs_gpu_write_enum_desc(const WCHAR* path, const WCHAR* text)
     return status == ERROR_SUCCESS;
 }
 
+/* El driver guarda unas veces el prefijo "@oemNN.inf,%key%;" y otras solo el
+ * texto resuelto, así que se compara únicamente lo que sigue al ';'. */
+static const WCHAR* rs_gpu_desc_tail(const WCHAR* text)
+{
+    const WCHAR* semicolon = wcschr(text, L';');
+    return semicolon ? semicolon + 1 : text;
+}
+
 static int rs_gpu_enum_matches(const RS_GPU_STATE* item, const WCHAR* text)
 {
     WCHAR current[RS_GPU_TEXT_CAP];
@@ -520,7 +528,7 @@ static int rs_gpu_enum_matches(const RS_GPU_STATE* item, const WCHAR* text)
         return 0;
     if (!rs_gpu_read_enum_desc(item->EnumKeyPath, current))
         return 0;
-    return wcscmp(current, text) == 0;
+    return wcscmp(rs_gpu_desc_tail(current), rs_gpu_desc_tail(text)) == 0;
 }
 
 /* Resolves the PnP instance behind a display class-key index and captures its
@@ -590,7 +598,6 @@ static int rs_gpu_capture_enum(RS_GPU_STATE* item, const wchar_t* driver_index)
     return 1;
 }
 
-/* Restarts the adapter so the display stack re-reads the description. */
 /* ---------------------------------------------------------------------------
  * Control\Video\{GUID}\000x
  *
@@ -708,7 +715,8 @@ static int rs_gpu_cv_matches(const RS_GPU_STATE* item,
             if (!(item->CvValueMask & (1UL << value)))
                 continue;
             if (!rs_gpu_read_wide(path, kValues[value], current,
-                    _countof(current)) || wcscmp(current, texts[value]) != 0)
+                    _countof(current)) ||
+                wcscmp(rs_gpu_desc_tail(current), rs_gpu_desc_tail(texts[value])) != 0)
                 return 0;
             matched = 1;
         }
@@ -844,7 +852,7 @@ static int rs_gpu_prop_matches(const RS_GPU_STATE* item, const WCHAR* text)
     WCHAR current[RS_GPU_TEXT_CAP];
     if (!text[0] || !rs_gpu_prop_read(item, current))
         return 0;
-    return wcscmp(current, text) == 0;
+    return wcscmp(rs_gpu_desc_tail(current), rs_gpu_desc_tail(text)) == 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -853,6 +861,10 @@ static int rs_gpu_prop_matches(const RS_GPU_STATE* item, const WCHAR* text)
  * HardwareInformation.qwMemorySize (REG_QWORD) and MemorySize (REG_DWORD) are
  * read next to the name, so a 16 GB card renamed to a 6 GB model has to report
  * 6 GB. The legacy DWORD caps at 0xFFF00000 once the card exceeds 4 GB.
+ *
+ * The physical size is taken from the recorded original model, not from the
+ * registry: a previous run can leave the key holding an already spoofed value,
+ * and restoring that would leave the machine advertising the wrong memory.
  * ------------------------------------------------------------------------- */
 
 static int rs_gpu_read_qword(const WCHAR* path, const WCHAR* name,
@@ -949,31 +961,61 @@ static ULONG rs_gpu_vram_for(const char* name)
     return 0;
 }
 
+/* Legacy DWORD for a size: capped at 0xFFF00000 above 4 GB, as real drivers do. */
+static ULONG rs_gpu_legacy_for(ULONG mib)
+{
+    ULONGLONG bytes = (ULONGLONG)mib << 20;
+    return mib > 4096 ? 0xFFF00000UL : (ULONG)(bytes - 0x100000);
+}
+
+static ULONGLONG rs_gpu_memory_original_bytes(const RS_GPU_STATE* item)
+{
+    ULONG mib = rs_gpu_vram_for(item->Value[0].Current);
+    if (mib)
+        return (ULONGLONG)mib << 20;
+    return item->MemoryOriginalBytes;
+}
+
+static ULONG rs_gpu_memory_original_legacy(const RS_GPU_STATE* item)
+{
+    ULONG mib = rs_gpu_vram_for(item->Value[0].Current);
+    if (mib)
+        return rs_gpu_legacy_for(mib);
+    return item->MemoryOriginalLegacy;
+}
+
 static void rs_gpu_memory_capture(RS_GPU_STATE* item)
 {
+    ULONG original_mib = rs_gpu_vram_for(item->Value[0].Current);
+    ULONG mib;
+
     item->MemoryCaptured = 0;
     if (rs_gpu_read_qword(item->KeyPath,
             L"HardwareInformation.qwMemorySize", &item->MemoryOriginalBytes))
         item->MemoryCaptured = 1;
     rs_gpu_read_dword(item->KeyPath, L"HardwareInformation.MemorySize",
         &item->MemoryOriginalLegacy);
-    if (item->MemoryCaptured) {
-        ULONG mib = rs_gpu_vram_for(item->Value[0].Replacement);
-        if (mib) {
-            ULONGLONG bytes = (ULONGLONG)mib << 20;
-            item->MemorySpoofBytes = bytes;
-            item->MemorySpoofLegacy = mib > 4096 ? 0xFFF00000UL :
-                (ULONG)(bytes - 0x100000);
-        }
+    if (!item->MemoryCaptured)
+        return;
+    /* The registry may already hold a value from an earlier run; the model the
+     * card reports is the physical truth. */
+    if (original_mib) {
+        item->MemoryOriginalBytes = (ULONGLONG)original_mib << 20;
+        item->MemoryOriginalLegacy = rs_gpu_legacy_for(original_mib);
+    }
+    mib = rs_gpu_vram_for(item->Value[0].Replacement);
+    if (mib) {
+        item->MemorySpoofBytes = (ULONGLONG)mib << 20;
+        item->MemorySpoofLegacy = rs_gpu_legacy_for(mib);
     }
 }
 
 static int rs_gpu_memory_write(const RS_GPU_STATE* item, int spoof)
 {
     ULONGLONG bytes = spoof ? item->MemorySpoofBytes :
-        item->MemoryOriginalBytes;
+        rs_gpu_memory_original_bytes(item);
     ULONG legacy = spoof ? item->MemorySpoofLegacy :
-        item->MemoryOriginalLegacy;
+        rs_gpu_memory_original_legacy(item);
     int failures = 0;
 
     if (!item->MemoryCaptured || !bytes)
@@ -999,7 +1041,7 @@ static int rs_gpu_memory_matches(const RS_GPU_STATE* item, int spoof)
             L"HardwareInformation.qwMemorySize", &bytes))
         return 0;
     if (!spoof)
-        return bytes == item->MemoryOriginalBytes;
+        return bytes == rs_gpu_memory_original_bytes(item);
     if (!item->MemorySpoofBytes || bytes != item->MemorySpoofBytes)
         return 0;
     if (item->MemorySpoofLegacy &&
@@ -1049,7 +1091,9 @@ static int rs_gpu_restart_device(const RS_GPU_STATE* item)
     if (restarted)
         Sleep(2500);
     return restarted;
-}static int rs_gpu_write_text(const RS_GPU_STATE* item, int value,
+}
+
+static int rs_gpu_write_text(const RS_GPU_STATE* item, int value,
     const char* text)
 {
     WCHAR data[RS_GPU_TEXT_CAP];
@@ -1204,15 +1248,17 @@ int rs_gpu_restore(RS_GPU_STATE* items, ULONG count, const wchar_t* path,
     int failures = 0;
     for (gpu = 0; gpu < count; ++gpu) {
         RS_GPU_STATE* item = &items[gpu];
+        int restarted = 0;
         if (!item->Captured)
             continue;
+        /* Not gated on the Applied flags: a previous restore clears them and
+         * the display driver re-caches whatever it had, so the recorded
+         * original is written back whether or not this run applied anything. */
         for (value = 0; value < RS_GPU_VALUE_COUNT; ++value) {
             RS_GPU_VALUE* entry = &item->Value[value];
-            if (!entry->Applied || !entry->Replacement[0])
+            if (!entry->Current[0] || !entry->Replacement[0])
                 continue;
             if (rs_gpu_current_matches(item, (int)value, 1, entry->Current)) {
-                /* Already back at the original, e.g. after the display driver
-                 * rewrote the value on its own restart. */
                 entry->Applied = 0;
                 continue;
             }
@@ -1233,23 +1279,45 @@ int rs_gpu_restore(RS_GPU_STATE* items, ULONG count, const wchar_t* path,
             }
             entry->Applied = 0;
         }
-        if (item->EnumCaptured && item->EnumApplied) {
-            if (!rs_gpu_enum_matches(item, item->EnumSpoof)) {
-                fwprintf(stderr, L"  GPU %ls description changed; left unchanged.\n",
-                    item->Friendly);
-                ++failures;
-            } else if (!rs_gpu_write_enum_desc(item->EnumKeyPath,
-                    item->EnumOriginal) ||
-                !rs_gpu_enum_matches(item, item->EnumOriginal)) {
-                fwprintf(stderr, L"  GPU %ls description restore failed.\n",
-                    item->Friendly);
-                ++failures;
-            } else {
+        if (item->EnumCaptured) {
+            if (rs_gpu_enum_matches(item, item->EnumSpoof)) {
+                if (!rs_gpu_write_enum_desc(item->EnumKeyPath,
+                        item->EnumOriginal) ||
+                    !rs_gpu_enum_matches(item, item->EnumOriginal)) {
+                    fwprintf(stderr,
+                        L"  GPU %ls description restore failed.\n",
+                        item->Friendly);
+                    ++failures;
+                } else {
+                    item->EnumApplied = 0;
+                    restarted = 1;
+                }
+            } else if (rs_gpu_enum_matches(item, item->EnumOriginal)) {
+                /* Already back at the original, but the adapter still has to
+                 * start again so the display stack re-reads it. */
                 item->EnumApplied = 0;
-                rs_gpu_restart_device(item);
+                restarted = 1;
+            } else {
+                fwprintf(stderr,
+                    L"  GPU %ls description changed; left unchanged.\n",
+                    item->Friendly);
+                ++failures;
             }
         }
-        if (item->CvCaptured && item->CvApplied) {
+        if (restarted) {
+            rs_gpu_restart_device(item);
+            /* The driver rewrites the HardwareInformation.* strings from its
+             * cache when it starts, so the originals go back after it. */
+            for (value = 0; value < RS_GPU_VALUE_COUNT; ++value) {
+                RS_GPU_VALUE* entry = &item->Value[value];
+                if (!entry->Current[0] || !entry->Replacement[0])
+                    continue;
+                if (!rs_gpu_current_matches(item, (int)value, 1,
+                        entry->Current))
+                    rs_gpu_write_text(item, (int)value, entry->Current);
+            }
+        }
+        if (item->CvCaptured) {
             WCHAR* texts[RS_GPU_CV_VALUES];
             rs_gpu_cv_original_texts(item, texts);
             if (rs_gpu_cv_write_all(item, (const WCHAR* const*)texts))
@@ -1257,14 +1325,16 @@ int rs_gpu_restore(RS_GPU_STATE* items, ULONG count, const wchar_t* path,
             else
                 item->CvApplied = 0;
         }
-        if (item->PropCaptured && item->PropApplied) {
+        if (item->PropCaptured) {
             if (!rs_gpu_prop_write(item, item->PropOriginal) ||
                 !rs_gpu_prop_matches(item, item->PropOriginal))
                 ++failures;
             else
                 item->PropApplied = 0;
         }
-        if (item->MemoryCaptured && item->MemoryApplied) {
+        /* After the restart, and after the strings: the driver rewrites the
+         * memory values from its cache on start too. */
+        if (item->MemoryCaptured) {
             if (rs_gpu_memory_write(item, 0) ||
                 !rs_gpu_memory_matches(item, 0))
                 ++failures;
@@ -1278,6 +1348,17 @@ int rs_gpu_restore(RS_GPU_STATE* items, ULONG count, const wchar_t* path,
         rs_gpu_error(error, error_capacity,
             L"One or more GPU values failed to restore.");
     return failures;
+}
+
+/* Una superficie cuenta como cumplida cuando el estado actual coincide con el
+ * reemplazo o con el original grabado. Si el reemplazo elegido coincide con el
+ * original (misma VRAM, mismo nombre), ambas lecturas dan verdadero y no hay
+ * nada que distinguir: se acepta en vez de reportar CHANGED. */
+static int rs_gpu_surface_ok(int spoofed, int original, int require_original)
+{
+    if (spoofed && original)
+        return 1;
+    return require_original ? original : spoofed;
 }
 
 int rs_gpu_verify(const RS_GPU_STATE* items, ULONG count,
@@ -1303,15 +1384,14 @@ int rs_gpu_verify(const RS_GPU_STATE* items, ULONG count,
                 entry->Replacement);
             original = rs_gpu_current_matches(item, (int)value, 1,
                 entry->Current);
-            if (spoofed != require_original && original == require_original)
-                continue;
-            ++item_failures;
+            if (!rs_gpu_surface_ok(spoofed, original, require_original))
+                ++item_failures;
         }
         if (item->EnumCaptured && item->EnumSpoof[0]) {
             int enum_spoofed = rs_gpu_enum_matches(item, item->EnumSpoof);
             int enum_original = rs_gpu_enum_matches(item, item->EnumOriginal);
-            if (!(enum_spoofed != require_original &&
-                    enum_original == require_original))
+            if (!rs_gpu_surface_ok(enum_spoofed, enum_original,
+                    require_original))
                 ++item_failures;
         }
         if (item->CvCaptured) {
@@ -1325,8 +1405,7 @@ int rs_gpu_verify(const RS_GPU_STATE* items, ULONG count,
             rs_gpu_cv_original_texts(item, texts);
             cv_original = rs_gpu_cv_matches(item,
                 (const WCHAR* const*)texts);
-            if (!(cv_spoofed != require_original &&
-                    cv_original == require_original))
+            if (!rs_gpu_surface_ok(cv_spoofed, cv_original, require_original))
                 ++item_failures;
         }
         if (item->PropCaptured) {
@@ -1336,15 +1415,15 @@ int rs_gpu_verify(const RS_GPU_STATE* items, ULONG count,
             rs_gpu_wide(prop, item->Value[0].Replacement);
             prop_spoofed = rs_gpu_prop_matches(item, prop);
             prop_original = rs_gpu_prop_matches(item, item->PropOriginal);
-            if (!(prop_spoofed != require_original &&
-                    prop_original == require_original))
+            if (!rs_gpu_surface_ok(prop_spoofed, prop_original,
+                    require_original))
                 ++item_failures;
         }
         if (item->MemoryCaptured && item->MemorySpoofBytes) {
             int memory_spoofed = rs_gpu_memory_matches(item, 1);
             int memory_original = rs_gpu_memory_matches(item, 0);
-            if (!(memory_spoofed != require_original &&
-                    memory_original == require_original))
+            if (!rs_gpu_surface_ok(memory_spoofed, memory_original,
+                    require_original))
                 ++item_failures;
         }
         failures += item_failures;
@@ -1405,7 +1484,7 @@ void rs_gpu_probe_mode(int patch)
     }
     if (!rs_driver_open()) {
         wchar_t driver_error[256];
-        ZeroMemory(driver_error, sizeof(driver_error));
+        ZeroMemory(&driver_error, sizeof(driver_error));
         if (!rs_driver_ensure(driver_error, _countof(driver_error))) {
             wprintf(L"GPU probe: driver unavailable: %ls\n", driver_error);
             return;
@@ -1414,8 +1493,9 @@ void rs_gpu_probe_mode(int patch)
     status = rs_driver_gpu(&request, &reply, &information);
     wprintf(L"GPU probe: mode=%d adapter=%ls driver=%08lX status=%08lX info=%lu candidates=%lu paired=%lu patched=%lu skipped=%lu modules=%lu address=0x%IX\n",
         request.Mode, request.CurrentAdapter, (ULONG)status,
-        (ULONG)reply.LastStatus, information, reply.Candidates, reply.Paired,
-        reply.Patched, reply.Skipped, reply.Modules, reply.FirstAddress);
+        (ULONG)reply.LastStatus, (ULONG)information, reply.Candidates,
+        reply.Paired, reply.Patched, reply.Skipped, reply.Modules,
+        reply.FirstAddress);
 }
 
 void rs_gpu_print_scan(void)

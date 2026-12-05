@@ -4,7 +4,7 @@
 #include <identity.h>
 #include <nt/nt.hxx>
 
-/* Runtime identity shared by the standalone FeloniousSpoofer driver and mapper.
+/* Runtime identity shared by the driver and mapper.
  * The boot id is the only runtime input, so the key is deterministic per boot. */
 namespace rt_identity
 {
@@ -22,8 +22,8 @@ namespace rt_identity
 		HKEY key = nullptr;
 		DWORD value = 0, size = sizeof( value ), type = 0;
 		if ( RegOpenKeyExW( HKEY_LOCAL_MACHINE,
-				 L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters",
-				 0, KEY_READ, &key ) == ERROR_SUCCESS && key )
+			 L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters",
+			 0, KEY_READ, &key ) == ERROR_SUCCESS && key )
 		{
 			RegQueryValueExW( key, L"BootId", nullptr, &type, ( LPBYTE )&value, &size );
 			RegCloseKey( key );
@@ -42,13 +42,13 @@ namespace rt_identity
 
 	inline std::wstring stem( ULONG attempt )
 	{
-		std::wstring name = L"FeloniousSpooferG25";
+		std::wstring name = RT_NAME_BASE;
 		if ( attempt )
 			name += std::to_wstring( attempt );
 		return name;
 	}
 
-	/* "\\Device\\FeloniousSpoofer", with a decimal attempt suffix when nonzero. */
+	/* "\Device\<base>", with a decimal attempt suffix when nonzero. */
 	inline std::wstring object_name( const wchar_t* prefix, ULONG attempt )
 	{
 		return std::wstring( prefix ) + stem( attempt );

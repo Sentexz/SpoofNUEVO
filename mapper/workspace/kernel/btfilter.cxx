@@ -2,6 +2,7 @@
 #include <kernel/btfilter.hxx>
 
 #include <bcrypt.h>
+#include <sstream>
 #pragma comment(lib, "bcrypt.lib")
 
 namespace

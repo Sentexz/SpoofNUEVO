@@ -160,7 +160,7 @@ static int rs_monitor_mutate(UCHAR* replacement, const UCHAR* original,
     for (index = 0x36; index + 18 <= 0x80; ++index) {
         if (replacement[index] == 0 && replacement[index + 1] == 0 &&
             replacement[index + 2] == 0 && replacement[index + 3] == 0xFC) {
-            static const char name[] = "FELONIOUS\n   ";
+            static const char name[] = "MIDNIGHT\n   ";
             memcpy(replacement + index + 5, name, 13);
             break;
         }

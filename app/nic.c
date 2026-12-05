@@ -13,7 +13,9 @@
 #include <winsock2.h>
 #include <iphlpapi.h>
 #include <setupapi.h>
+#define INITGUID
 #include <devguid.h>
+#include <devpkey.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,9 +27,13 @@
 #ifndef IF_TYPE_IEEE80211
 #define IF_TYPE_IEEE80211 71
 #endif
+/* Not present in every SDK header set. */
+#ifndef SPDRP_NETCFGINSTANCEID
+#define SPDRP_NETCFGINSTANCEID 0x00000018UL
+#endif
 
 #define RS_NIC_MAGIC   0x4B4E5352UL /* RSNK */
-#define RS_NIC_VERSION 2UL
+#define RS_NIC_VERSION 3UL
 #define RS_NIC_CLASS L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e972-e325-11ce-bfc1-08002be10318}"
 
 typedef struct _RS_NIC_FILE {
@@ -79,6 +85,7 @@ int rs_nic_load(const wchar_t* path, RS_NIC_STATE* items, ULONG* count)
     HANDLE handle;
     DWORD read = 0;
     LARGE_INTEGER size;
+    ULONG header[4];
     ULONG expected;
 
     if (!path || !items || !count)
@@ -88,15 +95,31 @@ int rs_nic_load(const wchar_t* path, RS_NIC_STATE* items, ULONG* count)
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (handle == INVALID_HANDLE_VALUE)
         return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    if (!ReadFile(handle, header, sizeof(header), &read, NULL) ||
+        read != sizeof(header)) {
+        CloseHandle(handle);
+        return -1;
+    }
+    if (header[0] != RS_NIC_MAGIC) {
+        CloseHandle(handle);
+        return -1;
+    }
+    /* Version first: a changed field layout also changes the file size, so a
+     * size check ahead of it would report the old journal as corrupt. */
+    if (header[1] != RS_NIC_VERSION) {
+        CloseHandle(handle);
+        return 0; /* re-capture */
+    }
+    memcpy(&File, header, sizeof(header));
     if (!GetFileSizeEx(handle, &size) || size.QuadPart != sizeof(File) ||
-        !ReadFile(handle, &File, sizeof(File), &read, NULL) ||
-        read != sizeof(File)) {
+        !ReadFile(handle, (UCHAR*)&File + sizeof(header),
+            (DWORD)(sizeof(File) - sizeof(header)), &read, NULL) ||
+        read != sizeof(File) - sizeof(header)) {
         CloseHandle(handle);
         return -1;
     }
     CloseHandle(handle);
-    if (File.Magic != RS_NIC_MAGIC || File.Version != RS_NIC_VERSION ||
-        File.Size != sizeof(File) || File.Count > RS_NIC_MAX)
+    if (File.Size != sizeof(File) || File.Count > RS_NIC_MAX)
         return -1;
     expected = File.Checksum;
     File.Checksum = 0;
@@ -332,6 +355,162 @@ void rs_nic_generate_mac(const char* original, char replacement[13])
     memcpy(replacement, "020000000001", 13);
 }
 
+/* ---------------------------------------------------------------------------
+ * Device properties (DEVPKEY_Device_DeviceDesc / FriendlyName)
+ *
+ * The class key DriverDesc is what the INF writes; what Get-NetAdapter and
+ * Device Manager show is the cached device property, so the name has to be set
+ * there or the description never changes on screen. The adapter restart
+ * re-installs from the INF, so the property is written after it.
+ * ------------------------------------------------------------------------- */
+
+static int rs_nic_prop_device(const RS_NIC_STATE* item, HDEVINFO* out_set,
+    SP_DEVINFO_DATA* out_data)
+{
+    HDEVINFO set;
+    SP_DEVINFO_DATA data;
+    DWORD index = 0;
+
+    if (!item || !item->Instance[0])
+        return 0;
+    set = SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, NULL, NULL, DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE)
+        return 0;
+    ZeroMemory(&data, sizeof(data));
+    data.cbSize = sizeof(data);
+    while (SetupDiEnumDeviceInfo(set, index, &data)) {
+        WCHAR instance[256];
+        ++index;
+        if (!SetupDiGetDeviceInstanceIdW(set, &data, instance,
+                _countof(instance), NULL))
+            continue;
+        if (_wcsicmp(instance, item->Instance) != 0)
+            continue;
+        *out_set = set;
+        *out_data = data;
+        return 1;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return 0;
+}
+
+static int rs_nic_prop_read(const RS_NIC_STATE* item, const DEVPROPKEY* key,
+    WCHAR* text)
+{
+    HDEVINFO set = NULL;
+    SP_DEVINFO_DATA data;
+    DEVPROPTYPE type = 0;
+    DWORD size = RS_NIC_DESC_CAP * sizeof(WCHAR);
+
+    text[0] = 0;
+    if (!rs_nic_prop_device(item, &set, &data))
+        return 0;
+    if (!SetupDiGetDevicePropertyW(set, &data, key, &type, (PBYTE)text, size,
+            &size, 0) || type != DEVPROP_TYPE_STRING)
+        text[0] = 0;
+    SetupDiDestroyDeviceInfoList(set);
+    return text[0] != 0;
+}
+
+static int rs_nic_prop_write(const RS_NIC_STATE* item, const DEVPROPKEY* key,
+    const WCHAR* text)
+{
+    HDEVINFO set = NULL;
+    SP_DEVINFO_DATA data;
+    int ok;
+
+    if (!text[0] || !rs_nic_prop_device(item, &set, &data))
+        return 0;
+    ok = SetupDiSetDevicePropertyW(set, &data, key, DEVPROP_TYPE_STRING,
+        (const PBYTE)text, (DWORD)((wcslen(text) + 1) * sizeof(WCHAR)),
+        0) ? 1 : 0;
+    SetupDiDestroyDeviceInfoList(set);
+    return ok;
+}
+
+/* An empty expectation is not checked. */
+static int rs_nic_prop_matches(const RS_NIC_STATE* item, const DEVPROPKEY* key,
+    const WCHAR* text)
+{
+    WCHAR current[RS_NIC_DESC_CAP];
+    if (!text[0])
+        return 1;
+    if (!rs_nic_prop_read(item, key, current))
+        return 0;
+    return _wcsicmp(current, text) == 0;
+}
+
+/* The PnP instance behind the adapter GUID, needed to reach the properties.
+ * SPDRP_NETCFGINSTANCEID is not answered on every build, so the value is read
+ * from the device's own software key instead. */
+static int rs_nic_capture_instance(RS_NIC_STATE* item)
+{
+    HDEVINFO set;
+    SP_DEVINFO_DATA data;
+    DWORD index = 0;
+    int found = 0;
+
+    item->Instance[0] = 0;
+    set = SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, NULL, NULL, DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE)
+        return 0;
+    ZeroMemory(&data, sizeof(data));
+    data.cbSize = sizeof(data);
+    while (SetupDiEnumDeviceInfo(set, index, &data)) {
+        HKEY key;
+        WCHAR guid[64];
+        DWORD type = 0;
+        DWORD size = sizeof(guid);
+        ++index;
+        key = SetupDiOpenDevRegKey(set, &data, DICS_FLAG_GLOBAL, 0, DIREG_DRV,
+            KEY_QUERY_VALUE);
+        if (key == INVALID_HANDLE_VALUE)
+            continue;
+        if (RegQueryValueExW(key, L"NetCfgInstanceId", NULL, &type,
+                (BYTE*)guid, &size) == ERROR_SUCCESS && type == REG_SZ &&
+            _wcsicmp(guid, item->Guid) == 0) {
+            RegCloseKey(key);
+            if (SetupDiGetDeviceInstanceIdW(set, &data, item->Instance,
+                    _countof(item->Instance), NULL))
+                found = 1;
+            break;
+        }
+        RegCloseKey(key);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return found;
+}
+
+/* Description of the same vendor: the PCI ID does not change, so a Realtek
+ * name on a VEN_8086 device is its own tell. */
+static void rs_nic_pick_desc(const WCHAR* current, WCHAR* out)
+{
+    static const wchar_t* const kIntel[] = {
+        L"Intel(R) Ethernet Connection I219-V",
+        L"Intel(R) I211 Gigabit Network Connection",
+        L"Intel(R) Ethernet Connection (2) I219-V",
+        L"Intel(R) Ethernet Controller I226-V",
+        L"Intel(R) Ethernet Connection (14) I219-V"
+    };
+    static const wchar_t* const kRealtek[] = {
+        L"Realtek PCIe GbE Family Controller",
+        L"Realtek Gaming 2.5GbE Family Controller",
+        L"Realtek PCIe 2.5GbE Family Controller"
+    };
+    const wchar_t* const* list = kIntel;
+    size_t count = _countof(kIntel);
+    size_t pick;
+
+    if (wcsstr(current, L"Realtek") || wcsstr(current, L"RTL")) {
+        list = kRealtek;
+        count = _countof(kRealtek);
+    }
+    pick = rs_random_u32() % count;
+    if (_wcsicmp(list[pick], current) == 0)
+        pick = (pick + 1) % count;
+    wcsncpy_s(out, RS_NIC_DESC_CAP, list[pick], _TRUNCATE);
+}
+
 static void rs_nic_capture_identity(RS_NIC_STATE* item);
 
 int rs_nic_capture(RS_NIC_STATE* items, ULONG* count,
@@ -434,15 +613,6 @@ static int rs_nic_write_text(const wchar_t* path, const wchar_t* name,
  * Get-NetAdapter show next to the MAC. */
 static void rs_nic_capture_identity(RS_NIC_STATE* item)
 {
-    static const wchar_t* const kDescriptions[] = {
-        L"Intel(R) Ethernet Connection I219-V",
-        L"Realtek PCIe GbE Family Controller",
-        L"Intel(R) I211 Gigabit Network Connection",
-        L"Realtek Gaming 2.5GbE Family Controller",
-        L"Intel(R) Ethernet Connection I225-V"
-    };
-    wchar_t candidate[128];
-
     item->NameKeyPath[0] = 0;
     _snwprintf_s(item->NameKeyPath, _countof(item->NameKeyPath), _TRUNCATE,
         L"SYSTEM\\CurrentControlSet\\Control\\Network\\"
@@ -460,16 +630,27 @@ static void rs_nic_capture_identity(RS_NIC_STATE* item)
     if (wcscmp(item->SpoofedName, item->OriginalName) == 0)
         _snwprintf_s(item->SpoofedName, _countof(item->SpoofedName),
             _TRUNCATE, L"Ethernet %lu", (unsigned long)(2 + rs_random_u32() % 8));
-    wcsncpy_s(candidate, _countof(candidate),
-        kDescriptions[rs_random_u32() % _countof(kDescriptions)], _TRUNCATE);
-    if (item->OriginalDesc[0] &&
-        wcscmp(candidate, item->OriginalDesc) == 0)
-        wcsncpy_s(candidate, _countof(candidate),
-            kDescriptions[(rs_random_u32() + 1) % _countof(kDescriptions)],
-            _TRUNCATE);
-    wcsncpy_s(item->SpoofedDesc, _countof(item->SpoofedDesc), candidate,
-        _TRUNCATE);
     item->NameCaptured = 1;
+
+    /* The cached property is what is actually shown; without it the
+     * description never changes on screen. */
+    if (!rs_nic_capture_instance(item)) {
+        fwprintf(stderr, L"  NIC %ls: device instance not resolved (%lu).\n",
+            item->Friendly, GetLastError());
+        return;
+    }
+    if (!rs_nic_prop_read(item, &DEVPKEY_Device_DeviceDesc,
+            item->OriginalDeviceDesc))
+        fwprintf(stderr, L"  NIC %ls: DeviceDesc unreadable (%lu).\n",
+            item->Friendly, GetLastError());
+    if (!rs_nic_prop_read(item, &DEVPKEY_Device_FriendlyName,
+            item->OriginalFriendly)) {
+        fwprintf(stderr, L"  NIC %ls: FriendlyName unreadable (%lu).\n",
+            item->Friendly, GetLastError());
+        return;
+    }
+    rs_nic_pick_desc(item->OriginalFriendly, item->SpoofedDesc);
+    item->PropCaptured = 1;
 }
 
 static int rs_nic_get_mac(const wchar_t* guid, char mac[13], int* up)
@@ -749,6 +930,31 @@ int rs_nic_apply(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
                     item->Friendly, filter_error);
             wprintf(L"  NIC %ls: already applied (%S)\n",
                 item->Friendly, current);
+            /* A restart or a driver reload puts the INF description back, so the
+             * visible identity is re-asserted here too. */
+            if (!item->PropCaptured) {
+                fwprintf(stderr,
+                    L"  NIC %ls: device description not located; the visible name will stay as it is.\n",
+                    item->Friendly);
+            } else if (!rs_nic_prop_write(item, &DEVPKEY_Device_DeviceDesc,
+                           item->SpoofedDesc) ||
+                !rs_nic_prop_write(item, &DEVPKEY_Device_FriendlyName,
+                    item->SpoofedDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_DeviceDesc,
+                    item->SpoofedDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_FriendlyName,
+                    item->SpoofedDesc)) {
+                fwprintf(stderr,
+                    L"  NIC %ls: device description update failed.\n",
+                    item->Friendly);
+                ++failures;
+            } else if (!item->PropApplied) {
+                item->PropApplied = 1;
+                wprintf(L"  NIC %ls: device description updated\n",
+                    item->Friendly);
+            }
+            if (!rs_nic_save(path, items, count))
+                ++failures;
             continue;
         }
         if (_stricmp(current, item->OriginalMac) != 0) {
@@ -785,7 +991,7 @@ int rs_nic_apply(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
                 !rs_nic_write_text(item->NameKeyPath, L"Name",
                     item->SpoofedName))
                 ok = 0;
-            if (item->OriginalDesc[0] && item->SpoofedDesc[0] &&
+            if (item->SpoofedDesc[0] &&
                 !rs_nic_write_text(item->KeyPath, L"DriverDesc",
                     item->SpoofedDesc))
                 ok = 0;
@@ -825,6 +1031,31 @@ int rs_nic_apply(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
                 rs_nic_wait_mac(item->Guid, item->OriginalMac);
                 ++failures;
                 continue;
+            }
+        }
+        /* After the restart: it re-installs from the INF and puts the original
+         * description back, so the property is written now. */
+        if (item->NameApplied) {
+            if (!item->PropCaptured) {
+                fwprintf(stderr,
+                    L"  NIC %ls: device description not located; the visible name will stay as it is.\n",
+                    item->Friendly);
+            } else if (!rs_nic_prop_write(item, &DEVPKEY_Device_DeviceDesc,
+                           item->SpoofedDesc) ||
+                !rs_nic_prop_write(item, &DEVPKEY_Device_FriendlyName,
+                    item->SpoofedDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_DeviceDesc,
+                    item->SpoofedDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_FriendlyName,
+                    item->SpoofedDesc)) {
+                fwprintf(stderr,
+                    L"  NIC %ls: device description update failed.\n",
+                    item->Friendly);
+                ++failures;
+            } else {
+                item->PropApplied = 1;
+                wprintf(L"  NIC %ls: device description updated\n",
+                    item->Friendly);
             }
         }
         {
@@ -876,6 +1107,7 @@ int rs_nic_restore(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
         char current[13];
         int up = 0;
         int exists = 0;
+        int restart = 0;
 
         if (!item->Captured || !item->Applied)
             continue;
@@ -886,70 +1118,95 @@ int rs_nic_restore(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
             ++failures;
             continue;
         }
-        if (_stricmp(current, item->OriginalMac) == 0) {
-            if (rs_nic_replacement_in_registry(item))
-                rs_nic_write_value(item, item->Exists, item->Data,
-                    item->DataSize);
-            else if (!rs_nic_value_matches(item, &exists)) {
-                fwprintf(stderr, L"  NIC %ls registry value changed; left unchanged.\n",
-                    item->Friendly);
-                ++failures;
-                continue;
-            }
-            item->Applied = 0;
-            wprintf(L"  NIC %ls: original MAC already active\n", item->Friendly);
-            if (!rs_nic_save(path, items, count))
-                ++failures;
-            continue;
-        }
-        if (_stricmp(current, item->ReplacementMac) != 0) {
+        if (_stricmp(current, item->OriginalMac) != 0 &&
+            _stricmp(current, item->ReplacementMac) != 0) {
             fwprintf(stderr, L"  NIC %ls has an unexpected MAC (%S); left unchanged.\n",
                 item->Friendly, current);
             ++failures;
             continue;
         }
-        if (!rs_nic_replacement_in_registry(item)) {
+        if (_stricmp(current, item->ReplacementMac) == 0 &&
+            !rs_nic_replacement_in_registry(item)) {
             fwprintf(stderr, L"  NIC %ls registry value changed; left unchanged.\n",
                 item->Friendly);
             ++failures;
             continue;
         }
 
-        /* Restore the interface identity before the restart so one restart
-         * applies both the MAC and the original name. */
-        if (item->NameCaptured && item->NameApplied) {
-            if (rs_nic_write_text(item->NameKeyPath, L"Name",
-                    item->OriginalName) &&
-                (!item->OriginalDesc[0] ||
-                    rs_nic_write_text(item->KeyPath, L"DriverDesc",
-                        item->OriginalDesc))) {
-                item->NameApplied = 0;
-            } else {
+        /* El nombre y el DriverDesc vuelven antes del reinicio; la descripción
+         * visible, después, porque el reinicio la reescribe desde el INF. */
+        if (item->NameCaptured) {
+            int ok = 1;
+            if (!rs_nic_write_text(item->NameKeyPath, L"Name",
+                    item->OriginalName))
+                ok = 0;
+            if (item->OriginalDesc[0] &&
+                !rs_nic_write_text(item->KeyPath, L"DriverDesc",
+                    item->OriginalDesc))
+                ok = 0;
+            if (!ok) {
+                fwprintf(stderr, L"  NIC %ls identity restore failed.\n",
+                    item->Friendly);
                 ++failures;
             }
+            item->NameApplied = 0;
+            restart = 1;
         }
 
-        if (!rs_nic_write_value(item, item->Exists, item->Data,
-                item->DataSize) ||
-            !rs_nic_restart(item) ||
-            !rs_nic_wait_mac(item->Guid, item->OriginalMac)) {
-            fwprintf(stderr, L"  NIC %ls restore failed.\n", item->Friendly);
-            ++failures;
-            continue;
-        }
-        {
-            int permanent = rs_nic_wait_permanent(item->Guid,
-                item->OriginalMac);
-            if (permanent == 0) {
-                fwprintf(stderr,
-                    L"  NIC %ls permanent address did not restore.\n",
+        if (_stricmp(current, item->OriginalMac) != 0) {
+            if (!rs_nic_write_value(item, item->Exists, item->Data,
+                    item->DataSize)) {
+                fwprintf(stderr, L"  NIC %ls MAC restore failed.\n",
+                    item->Friendly);
+                ++failures;
+                continue;
+            }
+            restart = 1;
+        } else if (rs_nic_replacement_in_registry(item)) {
+            if (!rs_nic_write_value(item, item->Exists, item->Data,
+                    item->DataSize)) {
+                fwprintf(stderr, L"  NIC %ls MAC restore failed.\n",
                     item->Friendly);
                 ++failures;
                 continue;
             }
         }
+
+        if (restart && (!rs_nic_restart(item) ||
+            !rs_nic_wait_mac(item->Guid, item->OriginalMac))) {
+            fwprintf(stderr, L"  NIC %ls restore failed.\n", item->Friendly);
+            ++failures;
+            continue;
+        }
+        if (item->PropCaptured) {
+            if ((item->OriginalDeviceDesc[0] &&
+                    !rs_nic_prop_write(item, &DEVPKEY_Device_DeviceDesc,
+                        item->OriginalDeviceDesc)) ||
+                (item->OriginalFriendly[0] &&
+                    !rs_nic_prop_write(item, &DEVPKEY_Device_FriendlyName,
+                        item->OriginalFriendly)) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_FriendlyName,
+                    item->OriginalFriendly) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_DeviceDesc,
+                    item->OriginalDeviceDesc)) {
+                fwprintf(stderr, L"  NIC %ls description did not restore.\n",
+                    item->Friendly);
+                ++failures;
+                continue;
+            }
+            item->PropApplied = 0;
+        }
+        /* El permanente del filtro no sirve como veredicto: el filtro se acaba
+         * de borrar y responde con la dirección grabada en el chip. Se verifica
+         * el valor del registro, que es lo que se escribió. */
+        if (!rs_nic_value_matches(item, &exists)) {
+            fwprintf(stderr, L"  NIC %ls registry value did not restore.\n",
+                item->Friendly);
+            ++failures;
+            continue;
+        }
         item->Applied = 0;
-        wprintf(L"  NIC %ls: original MAC restored and verified\n",
+        wprintf(L"  NIC %ls: original identity restored and verified\n",
             item->Friendly);
         if (!rs_nic_save(path, items, count))
             ++failures;
@@ -957,23 +1214,44 @@ int rs_nic_restore(RS_NIC_STATE* items, ULONG count, const wchar_t* path,
     return failures;
 }
 
+/* El veredicto es la dirección activa, el valor del registro y la descripción
+ * del dispositivo. El permanente del filtro no vale aquí: restore borra el
+ * filtro y, sin él, la consulta devuelve la dirección grabada en el hardware en
+ * lugar de la configurada. */
 int rs_nic_compare(const RS_NIC_STATE* item)
 {
     char current[13];
     int up = 0;
-    int permanent;
+    int exists = 0;
+    int spoofed;
     if (!item || !item->Captured ||
         !rs_nic_get_mac(item->Guid, current, &up) || !up)
         return -2;
-    if (item->Applied && _stricmp(current, item->ReplacementMac) == 0) {
-        permanent = rs_nic_check_permanent(item->Guid, item->ReplacementMac);
-        return permanent == 0 ? -1 : 1;
+    spoofed = _stricmp(current, item->ReplacementMac) == 0;
+    if (!spoofed && _stricmp(current, item->OriginalMac) != 0)
+        return -1;
+    if (spoofed) {
+        if (!rs_nic_replacement_in_registry(item))
+            return -1;
+    } else if (!rs_nic_value_matches(item, &exists)) {
+        return -1;
     }
-    if (_stricmp(current, item->OriginalMac) == 0) {
-        permanent = rs_nic_check_permanent(item->Guid, item->OriginalMac);
-        return permanent == 0 ? -1 : 0;
+    if (item->PropCaptured) {
+        if (spoofed) {
+            if (!rs_nic_prop_matches(item, &DEVPKEY_Device_DeviceDesc,
+                    item->SpoofedDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_FriendlyName,
+                    item->SpoofedDesc))
+                return -1;
+        } else {
+            if (!rs_nic_prop_matches(item, &DEVPKEY_Device_DeviceDesc,
+                    item->OriginalDeviceDesc) ||
+                !rs_nic_prop_matches(item, &DEVPKEY_Device_FriendlyName,
+                    item->OriginalFriendly))
+                return -1;
+        }
     }
-    return -1;
+    return spoofed ? 1 : 0;
 }
 
 void rs_nic_print_scan(void)

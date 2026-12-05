@@ -133,7 +133,19 @@ NTSTATUS RsHandleSmbios(PVOID Buffer, ULONG InputLength, ULONG OutputLength,
     PULONG Information);
 NTSTATUS RsHandleNic(PVOID Buffer, ULONG InputLength);
 NTSTATUS RsHandleGpu(PVOID Buffer, ULONG InputLength, ULONG OutputLength,
-    PULONG Information);BOOLEAN RsNicIsFilter(PDEVICE_OBJECT Device);
+    PULONG Information);
+
+/* Estado de la limpieza del bit de test signing.  Se publica en el reply de
+ * status para que el cliente sepa si el parche sigue vivo y con que resultado
+ * termino el ultimo intento. */
+extern volatile LONG g_CiActive;
+extern LONG g_CiCleanStatus;
+
+NTSTATUS RsCiClean(VOID);
+NTSTATUS RsCiRestore(VOID);
+ULONG RsCiHitCount(VOID);
+
+BOOLEAN RsNicIsFilter(PDEVICE_OBJECT Device);
 NTSTATUS RsNicDispatch(PDEVICE_OBJECT Device, PIRP Irp);
 NTSTATUS RsNicAttach(const WCHAR* Guid, const UCHAR Mac[6]);
 VOID RsNicDetachAll(VOID);
@@ -150,5 +162,13 @@ VOID RsFirmwareConfigure(const RS_SMBIOS_REQUEST* Request);
 ULONG RsFirmwareActive(VOID);
 NTSTATUS RsFirmwareHook(VOID);
 VOID RsFirmwareUnhook(VOID);
+
+/* SDK anteriores a 2004 no declaran ExAllocatePool2 ni POOL_FLAG_*.  El codigo
+ * solo usa la variante no paginada y no depende de que el bloque venga a cero,
+ * asi que el equivalente con tag es seguro. */
+#ifndef POOL_FLAG_NON_PAGED
+#define ExAllocatePool2(flags, size, tag) \
+    ExAllocatePoolWithTag(NonPagedPoolNx, (size), (tag))
+#endif
 
 #endif /* FELONIOUS_DRIVER_INTERNAL_H */

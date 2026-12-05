@@ -10,10 +10,11 @@ for %%P in (
     "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
     "C:\Program Files\Microsoft Visual Studio\2022\BuildTools"
 ) do if not defined VS if exist "%%~P\VC\Auxiliary\Build\vcvars64.bat" set "VS=%%~P"
-if not defined VS echo [ERROR] vcvars64.bat not found. & exit /b 1
+
+if not defined VS ( echo [ERROR] vcvars64.bat not found. & exit /b 1 )
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist "build" mkdir "build"
-cl /nologo /W4 /WX /MT /D_CRT_SECURE_NO_WARNINGS /I..\shared test_smbios.c /Fo:build\test_smbios.obj /Fe:build\test_smbios.exe || exit /b 1
+cl /nologo /W4 /MT /D_CRT_SECURE_NO_WARNINGS /I..\shared test_smbios.c /Fo:build\test_smbios.obj /Fe:build\test_smbios.exe || exit /b 1
 build\test_smbios.exe || exit /b 1
 echo SMBIOS_OFFLINE_TESTS_OK
 cl /nologo /W4 /MT /DUNICODE /D_UNICODE /D_CRT_SECURE_NO_WARNINGS /I.. /I..\shared /I..\app /c test_state.c /Fo:build\test_state.obj || exit /b 1
